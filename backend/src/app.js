@@ -16,6 +16,7 @@ const settingsRoutes = require('./routes/settingsRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
 const userRoutes = require('./routes/userRoutes');
 const adminRoutes = require('./routes/adminRoutes');
+const documentRequestRoutes = require('./routes/documentRequestRoutes');
 
 const app = express();
 
@@ -102,6 +103,7 @@ app.use('/api', auditRoutes);    // /api/audit-logs, /api/dashboard/kpis, /api/r
 app.use('/api/settings', settingsRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/users', userRoutes);
+app.use('/api/document-requests', documentRequestRoutes);
 app.use('/api/admin', adminRoutes); // POST /api/admin/schema/update, GET /api/admin/schema/verify
 
 // 404 fallback
