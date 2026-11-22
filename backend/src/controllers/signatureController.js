@@ -638,6 +638,7 @@ async function applyApproval(sigReq) {
     'signed', newHash, JSON.stringify({ ...meta, renderPieces: pieces, signedAt: timestamp.toISOString() }), doc.id,
   ]);
   await pool.query('UPDATE signature_requests SET status = $1, approved_at = $2 WHERE id = $3', ['approved', timestamp, sigReq.id]);
+  await pool.query("UPDATE document_requests SET status = 'Approved', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
 
   const [generatorRows] = await pool.query('SELECT email, full_name FROM users WHERE id = $1', [doc.generated_by]);
   if (generatorRows.length === 0) {
