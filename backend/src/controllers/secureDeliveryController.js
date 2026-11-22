@@ -387,6 +387,7 @@ async function initiateSecureDelivery(req, res) {
 
       if (doc.status === 'signed') {
         await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
+        await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
       }
       await recordAudit({
         userId: req.user.id, docId: doc.id, action: 'SECURE_DELIVER',
@@ -442,6 +443,7 @@ async function initiateSecureDelivery(req, res) {
 
     if (doc.status === 'signed') {
       await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
+      await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
     }
     await recordAudit({
       userId: req.user.id, docId: doc.id, action: 'SECURE_DELIVER',
@@ -1300,6 +1302,7 @@ async function initiateResubmitDelivery(req, res) {
     // Ensure document status is 'delivered'.
     if (doc.status === 'signed') {
       await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
+      await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
     }
 
     await recordAudit({
