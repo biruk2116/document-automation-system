@@ -216,6 +216,7 @@ async function getNotifications(req, res) {
     // but if it's still missing for any reason (e.g. a DB user without CREATE rights),
     // fall back to "nothing read yet" instead of 500ing the whole notifications feed.
     let readKeys = new Set();
+    let dismissedKeys = new Set();
     try {
       const [readRows] = await pool.query(
         'SELECT notification_key FROM notification_reads WHERE user_id = $1',
@@ -227,7 +228,19 @@ async function getNotifications(req, res) {
       console.warn('[notifications] notification_reads table missing — restart the server to auto-create it, or run migrations.');
     }
 
-    const withReadState = combined.map((n) => {
+    try {
+      const [dismissRows] = await pool.query(
+        'SELECT notification_key FROM notification_dismissals WHERE user_id = $1',
+        [req.user.id]
+      );
+      dismissedKeys = new Set((dismissRows || []).map((r) => r.notification_key));
+    } catch (dismissErr) {
+      // Non-fatal if table not yet migrated
+    }
+
+    const withReadState = combined
+      .filter((n) => !dismissedKeys.has(`${n.notification_type}-${n.id}`) && !dismissedKeys.has(String(n.id)))
+      .map((n) => {
       let notifyToken = null;
       let targetUrl = null;
 
@@ -289,9 +302,59 @@ async function getNotifications(req, res) {
       };
     });
 
-    console.log(`[notifications] Fetched ${withReadState.length} notifications for user ${req.user.id}`);
+    // Direct in-app alerts from notifications table (Super Admin <-> Generator <-> User)
+    let directNotifications = [];
+    try {
+      const [notifRows] = await pool.query(
+        `SELECT 
+           n.id,
+           n.user_id,
+           n.message,
+           n.request_id,
+           n.sender_id,
+           n.link AS target_url,
+           n.is_read,
+           n.created_at AS timestamp,
+           'request_alert' AS notification_type,
+           COALESCE(dr.requester_name, u_sender.full_name) AS requester_name,
+           u_sender.full_name AS sender_name,
+           u_sender.email AS sender_email,
+           dr.request_number,
+           dr.employee_id,
+           dr.document_type,
+           dr.purpose AS description,
+           dr.purpose AS request_title
+         FROM notifications n
+         LEFT JOIN users u_sender ON u_sender.id = n.sender_id
+         LEFT JOIN document_requests dr ON dr.id = n.request_id
+         WHERE n.user_id = $1
+           AND (n.is_dismissed IS FALSE OR n.is_dismissed IS NULL)
+         ORDER BY n.created_at DESC
+         LIMIT 30`,
+        [req.user.id]
+      );
+      directNotifications = (notifRows || [])
+        .filter((row) => (
+          !dismissedKeys.has(`request_alert-${row.id}`) &&
+          !dismissedKeys.has(`notification-${row.id}`) &&
+          !dismissedKeys.has(String(row.id))
+        ))
+        .map((row) => ({
+          ...row,
+          is_read: Boolean(row.is_read),
+        }));
+    } catch (notifErr) {
+      console.warn('[notifications] direct notifications table fetch fallback:', notifErr.message);
+    }
 
-    return res.status(200).json({ success: true, message: 'Notifications fetched.', data: withReadState });
+    const allMerged = [
+      ...directNotifications,
+      ...withReadState,
+    ]
+      .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+      .slice(0, 30);
+
+    return res.status(200).json({ success: true, message: 'Notifications fetched.', data: allMerged });
   } catch (err) {
     console.error('[notifications] fetch error:', err);
     console.error('[notifications] error stack:', err.stack);
@@ -300,34 +363,94 @@ async function getNotifications(req, res) {
 }
 
 /**
- * POST /api/notifications/:type/:id/read
- * Marks one notification as seen (idempotent) so the unread bell badge count
- * drops by exactly one the next time notifications are fetched — fired when the
- * user opens that notification's document in the in-app viewer, not just on hover.
+ * POST /api/notifications/:id/dismiss or POST /api/notifications/:type/:id/dismiss
+ * Permanently dismisses a notification for the authenticated user across page reloads.
+ * Preserves the notification record in the database for auditing and history.
+ */
+async function dismissNotification(req, res) {
+  const { type, id } = req.params;
+  const targetId = id || type;
+  const numId = parseInt(targetId, 10);
+  const notificationKey = type && id ? `${type}-${id}` : `notification-${targetId}`;
+
+  try {
+    if (!isNaN(numId)) {
+      await pool.query(
+        'UPDATE notifications SET is_dismissed = TRUE, dismissed_at = CURRENT_TIMESTAMP WHERE id = $1 AND user_id = $2',
+        [numId, req.user.id]
+      ).catch(() => {});
+    }
+
+    await pool.query(
+      'INSERT INTO notification_dismissals (user_id, notification_key) VALUES ($1, $2) ON CONFLICT (user_id, notification_key) DO NOTHING',
+      [req.user.id, notificationKey]
+    ).catch(() => {});
+
+    if (!isNaN(numId)) {
+      await pool.query(
+        'INSERT INTO notification_dismissals (user_id, notification_key) VALUES ($1, $2) ON CONFLICT (user_id, notification_key) DO NOTHING',
+        [req.user.id, `request_alert-${numId}`]
+      ).catch(() => {});
+      await pool.query(
+        'INSERT INTO notification_dismissals (user_id, notification_key) VALUES ($1, $2) ON CONFLICT (user_id, notification_key) DO NOTHING',
+        [req.user.id, `notification-${numId}`]
+      ).catch(() => {});
+    }
+
+    return res.status(200).json({ success: true, message: 'Notification dismissed permanently.' });
+  } catch (err) {
+    console.error('[notifications] dismiss error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to dismiss notification.' });
+  }
+}
+
+/**
+ * POST /api/notifications/:id/read or POST /api/notifications/:type/:id/read
+ * Marks one notification as seen in notifications table and notification_reads.
  */
 async function markNotificationRead(req, res) {
   const { type, id } = req.params;
-  const notificationKey = `${type}-${id}`;
+  const targetId = id || type;
+  const numId = parseInt(targetId, 10);
+  const notificationKey = type && id ? `${type}-${id}` : `notification-${targetId}`;
 
   try {
-    // PostgreSQL: Use ON CONFLICT DO NOTHING instead of INSERT IGNORE
+    if (!isNaN(numId)) {
+      await pool.query(
+        'UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2',
+        [numId, req.user.id]
+      ).catch(() => {});
+    }
+
     await pool.query(
       'INSERT INTO notification_reads (user_id, notification_key) VALUES ($1, $2) ON CONFLICT (user_id, notification_key) DO NOTHING',
       [req.user.id, notificationKey]
-    );
-    
-    console.log(`[notifications] Marked as read: ${notificationKey} for user ${req.user.id}`);
+    ).catch(() => {});
     
     return res.status(200).json({ success: true, message: 'Notification marked as read.' });
   } catch (err) {
-    if (err.code === '42P01') { // PostgreSQL: undefined_table
-      console.warn('[notifications] notification_reads table missing — mark-as-read skipped.');
-      return res.status(200).json({ success: true, message: 'Notification marked as read (not persisted — table missing).' });
-    }
     console.error('[notifications] markRead error:', err);
-    console.error('[notifications] error stack:', err.stack);
     return res.status(500).json({ success: false, message: 'Failed to mark notification as read.' });
   }
 }
 
-module.exports = { getNotifications, markNotificationRead };
+/**
+ * POST /api/notifications/mark-all-read
+ * Marks all notifications for this user as read.
+ */
+async function markAllNotificationsRead(req, res) {
+  try {
+    await pool.query('UPDATE notifications SET is_read = TRUE WHERE user_id = $1', [req.user.id]);
+    return res.status(200).json({ success: true, message: 'All notifications marked as read.' });
+  } catch (err) {
+    console.error('[notifications] markAllRead error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to mark notifications as read.' });
+  }
+}
+
+module.exports = {
+  getNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+  dismissNotification,
+};
