@@ -35,8 +35,26 @@ import DatabaseConnectionsPage from './pages/DatabaseConnectionsPage';
 import ExternalDatabaseConnectionsPage from './pages/ExternalDatabaseConnectionsPage';
 import UserManagementPage from './pages/UserManagementPage';
 import AuditLogsPage from './pages/AuditLogsPage';
+import RecipientRequestsPage from './pages/RecipientRequestsPage';
+import SuperAdminRequestsPage from './pages/SuperAdminRequestsPage';
+import SuperAdminReviewPage from './pages/SuperAdminReviewPage';
+import { useAuth } from './hooks/useAuth';
 
 import './App.css';
+
+function HomeRoute() {
+  const { user } = useAuth();
+  if (user?.role === ROLES.RECIPIENT || user?.role === 'user') {
+    return <Navigate to="/my-requests" replace />;
+  }
+  if (user?.role === ROLES.APPROVER) {
+    return <Navigate to="/approvals" replace />;
+  }
+  if (CAN_MANAGE_TEMPLATES.includes(user?.role)) {
+    return <Navigate to="/templates" replace />;
+  }
+  return <Navigate to="/documents" replace />;
+}
 
 export default function App() {
   return (
@@ -61,7 +79,7 @@ export default function App() {
           <Route path="/workflow-track/:token" element={<WorkflowTrackingPage />} />
 
           <Route element={<Layout />}>
-            <Route path="/" element={<Navigate to="/templates" replace />} />
+            <Route path="/" element={<HomeRoute />} />
 
             {/* Workflow result — full-page submission view for the Generator */}
             <Route
@@ -193,9 +211,52 @@ export default function App() {
                 </ProtectedRoute>
               }
             />
+            {/* Document Requests — External user / recipient */}
+            <Route
+              path="/my-requests"
+              element={
+                <ProtectedRoute>
+                  <RecipientRequestsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/my-requests/:id"
+              element={
+                <ProtectedRoute>
+                  <RecipientRequestsPage />
+                </ProtectedRoute>
+              }
+            />
+            {/* Document Requests — Super Admin & Generator */}
+            <Route
+              path="/admin/document-requests"
+              element={
+                <ProtectedRoute allowedRoles={[ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN, ROLES.GENERATOR]}>
+                  <SuperAdminRequestsPage />
+                </ProtectedRoute>
+              }
+            />
+            {/* Dedicated Full-Screen Request Review Page */}
+            <Route
+              path="/admin/document-requests/:id"
+              element={
+                <ProtectedRoute allowedRoles={[ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN, ROLES.GENERATOR]}>
+                  <SuperAdminReviewPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/admin/document-requests/review/:id"
+              element={
+                <ProtectedRoute allowedRoles={[ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN, ROLES.GENERATOR]}>
+                  <SuperAdminReviewPage />
+                </ProtectedRoute>
+              }
+            />
           </Route>
 
-          <Route path="*" element={<Navigate to="/templates" replace />} />
+          <Route path="*" element={<HomeRoute />} />
         </Routes>
           </AuthProvider>
         </ToastProvider>
