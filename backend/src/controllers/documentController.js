@@ -457,7 +457,7 @@ async function generateSingleDocument({ template, recordId, userId }) {
  * FR-014..FR-018: single PDF generation.
  */
 async function generateDocument(req, res) {
-  const { template_id, record_id } = req.body;
+  const { template_id, record_id, request_id } = req.body;
 
   if (!template_id || !record_id) {
     return res.status(400).json({ success: false, message: 'template_id and record_id are required.' });
@@ -470,6 +470,41 @@ async function generateDocument(req, res) {
     }
 
     const doc = await generateSingleDocument({ template, recordId: record_id, userId: req.user.id });
+
+    // Link to document_requests if this was generated for a recipient request
+    if (request_id) {
+      try {
+        const reqId = parseInt(request_id, 10);
+        const [drRows] = await pool.query(
+          'SELECT id, status, request_number, user_id, requester_name, requester_email, employee_id FROM document_requests WHERE id = ?',
+          [reqId]
+        );
+        if (drRows.length > 0) {
+          const dr = drRows[0];
+          await pool.query(
+            `UPDATE document_requests 
+             SET generated_doc_id = ?, template_id = ?, status = 'In Progress', updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [doc.id, template.id, reqId]
+          );
+          await pool.query(
+            `UPDATE generated_docs
+             SET recipient_id = COALESCE(recipient_id, ?),
+                 recipient_email = COALESCE(recipient_email, ?),
+                 recipient_name = COALESCE(recipient_name, ?)
+             WHERE id = ?`,
+            [dr.user_id || null, dr.requester_email || null, dr.requester_name || null, doc.id]
+          );
+          await pool.query(
+            `INSERT INTO document_request_history (request_id, from_status, to_status, action_name, changed_by, user_facing_message)
+             VALUES (?, ?, 'In Progress', 'DOCUMENT_GENERATED', ?, ?)`,
+            [reqId, dr.status, req.user.id, `Document ${doc.doc_uuid} generated for request ${dr.request_number}.`]
+          ).catch((e) => console.warn('[documents] doc_history insert warning:', e.message));
+        }
+      } catch (linkErr) {
+        console.warn('[documents] Could not link request_id to generated doc:', linkErr.message);
+      }
+    }
 
     return res.status(201).json({
       success: true,
