@@ -24,7 +24,7 @@ async function listUsers(req, res) {
 
   try {
     const [rows] = await pool.query(
-      `SELECT id, email, full_name, role, phone, is_active, avatar_url, created_at FROM users ${whereClause} ORDER BY created_at DESC`,
+      `SELECT id, email, full_name, role, is_active, avatar_url, created_at FROM users ${whereClause} ORDER BY created_at DESC`,
       params
     );
     return res.status(200).json({ success: true, message: 'Users fetched.', data: rows });
@@ -35,7 +35,7 @@ async function listUsers(req, res) {
 }
 
 /**
- * POST /api/users   body: { email, full_name, role, phone? }
+ * POST /api/users   body: { email, full_name, role }
  *
  * Creates the account with a random unusable placeholder password, then immediately
  * generates a 72-hour password-set token and emails a welcome link to the new user
@@ -46,7 +46,7 @@ async function listUsers(req, res) {
  * .requestPasswordReset) so the /reset-password page works for both cases.
  */
 async function createUser(req, res) {
-  const { email, full_name, role, phone } = req.body;
+  const { email, full_name, role } = req.body;
 
   if (!email || !full_name || !role) {
     return res.status(400).json({ success: false, message: 'email, full_name, and role are required.' });
@@ -74,9 +74,9 @@ async function createUser(req, res) {
     const expires = new Date(Date.now() + WELCOME_TOKEN_EXPIRY_HOURS * 60 * 60 * 1000);
 
     const [result] = await pool.query(
-      `INSERT INTO users (email, password_hash, full_name, role, phone, is_active, reset_token, reset_token_expires)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [email.trim().toLowerCase(), passwordHash, full_name, role, phone || null, 1, tokenHash, expires]
+      `INSERT INTO users (email, password_hash, full_name, role, is_active, reset_token, reset_token_expires)
+       VALUES (?, ?, ?, ?, 1, ?, ?)`,
+      [email.trim().toLowerCase(), passwordHash, full_name, role, tokenHash, expires]
     );
 
     // Welcome email with set-password link (same URL shape as forgot-password reset).
@@ -109,7 +109,7 @@ async function createUser(req, res) {
     return res.status(201).json({
       success: true,
       message: `Account created for ${full_name}. A welcome email with a set-password link has been sent to ${email}.${emailNote}`,
-      data: { id: result.insertId, email, full_name, role },
+      data: { id: result.insertId, email, full_name, role, setPasswordUrl },
     });
   } catch (err) {
     console.error('[users] create error:', err);
@@ -117,10 +117,10 @@ async function createUser(req, res) {
   }
 }
 
-/** PUT /api/users/:id   body: { full_name?, role?, phone? } */
+/** PUT /api/users/:id   body: { full_name?, role? } */
 async function updateUser(req, res) {
   const { id } = req.params;
-  const { full_name, role, phone } = req.body;
+  const { full_name, role } = req.body;
 
   if (role && !ASSIGNABLE_ROLES.includes(role)) {
     return res.status(400).json({ success: false, message: `role must be one of: ${ASSIGNABLE_ROLES.join(', ')}` });
@@ -136,8 +136,8 @@ async function updateUser(req, res) {
     }
 
     await pool.query(
-      'UPDATE users SET full_name = ?, role = ?, phone = ? WHERE id = ?',
-      [full_name ?? user.full_name, role ?? user.role, phone ?? user.phone, id]
+      'UPDATE users SET full_name = ?, role = ? WHERE id = ?',
+      [full_name ?? user.full_name, role ?? user.role, id]
     );
 
     return res.status(200).json({ success: true, message: 'User updated.' });
@@ -304,6 +304,8 @@ async function deleteUser(req, res) {
     }
 
     // 3. Delete remaining per-user rows not covered by the doc cascade above.
+    // Document requests where this user requested or was assigned to.
+    await client.query('DELETE FROM document_requests WHERE user_id = $1 OR assigned_to = $1', [userId]);
     // Signature requests where this user was the approver (on other docs).
     await client.query('DELETE FROM signature_requests WHERE approver_id = $1', [userId]);
     // Digital signatures produced by this user (on other docs).
@@ -412,7 +414,7 @@ async function listRecipients(req, res) {
  * no super-admin restriction to check since a user can always edit themselves.
  */
 async function updateOwnProfile(req, res) {
-  const { full_name, phone } = req.body;
+  const { full_name } = req.body;
 
   try {
     const [[user]] = await pool.query('SELECT * FROM users WHERE id = ?', [req.user.id]);
@@ -421,12 +423,12 @@ async function updateOwnProfile(req, res) {
     }
 
     await pool.query(
-      'UPDATE users SET full_name = ?, phone = ? WHERE id = ?',
-      [full_name ?? user.full_name, phone ?? user.phone, req.user.id]
+      'UPDATE users SET full_name = ? WHERE id = ?',
+      [full_name ?? user.full_name, req.user.id]
     );
 
     const [[updated]] = await pool.query(
-      'SELECT id, email, full_name, role, phone, avatar_url FROM users WHERE id = ?',
+      'SELECT id, email, full_name, role, avatar_url FROM users WHERE id = ?',
       [req.user.id]
     );
 
