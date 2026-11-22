@@ -19,6 +19,13 @@ const pool = new Pool({
   max: 10, // connection pool size
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000,
+});
+
+// Handle idle client errors gracefully (e.g. Neon serverless idle drop or PgBouncer reset)
+pool.on('error', (err) => {
+  console.warn('[db] PostgreSQL idle client lost connection (will reconnect on next query):', err.message);
 });
 
 // Converts MySQL-compatible SQL queries to PostgreSQL dialect
@@ -54,11 +61,29 @@ const originalQuery = pool.query.bind(pool);
 pool.query = async function(sql, params) {
   let result;
   
-  if (typeof sql === 'string') {
-    const { text, values } = convertQuery(sql, params || []);
-    result = await originalQuery(text, values);
-  } else {
-    result = await originalQuery(sql, params);
+  const runQuery = async () => {
+    if (typeof sql === 'string') {
+      const { text, values } = convertQuery(sql, params || []);
+      return await originalQuery(text, values);
+    } else {
+      return await originalQuery(sql, params);
+    }
+  };
+
+  try {
+    result = await runQuery();
+  } catch (err) {
+    const isConnLoss = err && (
+      err.message?.includes('Connection terminated') ||
+      err.code === 'ECONNRESET' ||
+      err.code === 'EPIPE'
+    );
+    if (isConnLoss) {
+      console.warn('[db] Connection lost unexpectedly. Retrying query once...', err.message);
+      result = await runQuery();
+    } else {
+      throw err;
+    }
   }
   
   // Normalize result format to match MySQL [rows, fields]
@@ -261,7 +286,9 @@ async function ensureSchema() {
       'CREATE_USER', 'UPDATE_USER', 'DELETE_USER', 'PASSWORD_RESET_REQUEST', 'PASSWORD_RESET_COMPLETE',
       'DELETE_DOCUMENT', 'SECURE_DELIVER', 'OTP_VERIFY', 'OWNERSHIP_CONFIRM', 'OWNERSHIP_REJECT',
       'OWNERSHIP_REJECTED_NOTIFY', 'DELIVERY_OWNED_NOTIFY', 'REVOKE_DOCUMENT',
-      'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT'
+      'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT',
+      'REQUEST_DOCUMENT', 'UPDATE_REQUEST', 'VALIDATE_REQUEST', 'ASSIGN_REQUEST', 'REJECT_REQUEST',
+      'RESUBMIT_REQUEST', 'REQUEST_CLARIFICATION', 'RESPOND_CLARIFICATION'
     ];
 
     // Ensure action_type enum exists
@@ -273,7 +300,8 @@ async function ensureSchema() {
           'CREATE_USER', 'UPDATE_USER', 'DELETE_USER', 'PASSWORD_RESET_REQUEST', 'PASSWORD_RESET_COMPLETE',
           'DELETE_DOCUMENT', 'SECURE_DELIVER', 'OTP_VERIFY', 'OWNERSHIP_CONFIRM', 'OWNERSHIP_REJECT',
           'OWNERSHIP_REJECTED_NOTIFY', 'DELIVERY_OWNED_NOTIFY', 'REVOKE_DOCUMENT',
-          'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT'
+          'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT',
+          'REQUEST_DOCUMENT', 'UPDATE_REQUEST'
         );
       EXCEPTION
         WHEN duplicate_object THEN null;
@@ -289,7 +317,8 @@ async function ensureSchema() {
           'CREATE_USER', 'UPDATE_USER', 'DELETE_USER', 'PASSWORD_RESET_REQUEST', 'PASSWORD_RESET_COMPLETE',
           'DELETE_DOCUMENT', 'SECURE_DELIVER', 'OTP_VERIFY', 'OWNERSHIP_CONFIRM', 'OWNERSHIP_REJECT',
           'OWNERSHIP_REJECTED_NOTIFY', 'DELIVERY_OWNED_NOTIFY', 'REVOKE_DOCUMENT',
-          'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT'
+          'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT',
+          'REQUEST_DOCUMENT', 'UPDATE_REQUEST'
         );
       EXCEPTION
         WHEN duplicate_object THEN null;
@@ -347,6 +376,7 @@ async function ensureSchema() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token VARCHAR(255);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_expires TIMESTAMP;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(32);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS employee_id VARCHAR(100);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active SMALLINT NOT NULL DEFAULT 1;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
     `);
@@ -368,6 +398,7 @@ async function ensureSchema() {
 
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_users_reset_token ON users(reset_token)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_users_employee_id ON users(employee_id)`);
     
     // Create default admin user if no users exist
     const [userCount] = await pool.query(`SELECT COUNT(*) as count FROM users`);
@@ -899,6 +930,313 @@ async function ensureSchema() {
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_deliveries_workflow_token ON document_deliveries(workflow_tracking_token_hash)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_deliveries_rejection_token ON document_deliveries(rejection_review_token_hash)`);
     console.log('[db] ✓ document_deliveries indexes ready');
+
+    // 15. Create document_requests table
+    console.log('[db] Creating document_requests table...');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS document_requests (
+        id SERIAL PRIMARY KEY,
+        request_number VARCHAR(50) NOT NULL UNIQUE,
+        user_id INT NOT NULL,
+        requester_name VARCHAR(255) NOT NULL,
+        requester_email VARCHAR(255) NOT NULL,
+        employee_id VARCHAR(100),
+        document_type VARCHAR(255),
+        template_id INT,
+        purpose TEXT NOT NULL,
+        additional_info TEXT,
+        status VARCHAR(50) NOT NULL DEFAULT 'Pending',
+        rejection_reason TEXT,
+        assigned_to INT,
+        assigned_at TIMESTAMP,
+        reviewed_by INT,
+        reviewed_at TIMESTAMP,
+        generated_doc_id INT,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE SET NULL,
+        FOREIGN KEY (assigned_to) REFERENCES users(id) ON DELETE SET NULL,
+        FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL,
+        FOREIGN KEY (generated_doc_id) REFERENCES generated_docs(id) ON DELETE SET NULL
+      )
+    `);
+
+    // Ensure columns are nullable even on existing databases
+    await pool.query(`
+      DO $$ BEGIN
+        ALTER TABLE users ALTER COLUMN phone DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      DO $$ BEGIN
+        ALTER TABLE users ALTER COLUMN employee_id DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      DO $$ BEGIN
+        ALTER TABLE document_requests ALTER COLUMN document_type DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      DO $$ BEGIN
+        ALTER TABLE document_requests ALTER COLUMN employee_id DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      DO $$ BEGIN
+        ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_user_id ON document_requests(user_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_status ON document_requests(status)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_assigned_to ON document_requests(assigned_to)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_generated_doc ON document_requests(generated_doc_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_deleted_at ON document_requests(deleted_at)`);
+    console.log('[db] ✓ document_requests table ready');
+
+    // 16. Create notifications table
+    console.log('[db] Creating notifications table...');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS notifications (
+        id SERIAL PRIMARY KEY,
+        user_id INT NOT NULL,
+        message TEXT NOT NULL,
+        request_id INT,
+        sender_id INT,
+        link VARCHAR(255),
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (request_id) REFERENCES document_requests(id) ON DELETE SET NULL,
+        FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE SET NULL
+      )
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_notifications_is_read ON notifications(is_read)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_notifications_request_id ON notifications(request_id)`);
+
+    await pool.query(`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_dismissed BOOLEAN DEFAULT FALSE`);
+    await pool.query(`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS dismissed_at TIMESTAMP NULL`);
+
+    // Create notification_dismissals table for permanent dismissal across all notification types
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS notification_dismissals (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INT NOT NULL,
+        notification_key VARCHAR(100) NOT NULL,
+        dismissed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        UNIQUE (user_id, notification_key)
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_notif_dismissals_user ON notification_dismissals(user_id)`);
+    console.log('[db] ✓ notifications and notification_dismissals tables ready');
+
+    // 17. Create document_request_types and document_request_history tables (Workflow B)
+    console.log('[db] Ensuring Workflow B document request tables and columns...');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS document_request_types (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(150) NOT NULL UNIQUE,
+        code VARCHAR(50) NOT NULL UNIQUE,
+        category VARCHAR(100) DEFAULT 'General',
+        description TEXT,
+        template_id INT REFERENCES templates(id) ON DELETE SET NULL,
+        fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_req_types_active ON document_request_types(is_active)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_req_types_code ON document_request_types(code)`);
+
+    // Ensure document_requests extended columns
+    await pool.query(`
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS request_type_id INT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS request_data JSONB DEFAULT '{}'::jsonb;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS verified_profile JSONB DEFAULT '{}'::jsonb;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS verification_status VARCHAR(50) DEFAULT 'VERIFIED';
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS verification_notes TEXT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS rejection_category VARCHAR(100);
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS rejection_explanation TEXT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS allow_resubmission BOOLEAN DEFAULT TRUE;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS is_resubmitted BOOLEAN DEFAULT FALSE;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS resubmission_count INT DEFAULT 0;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS priority VARCHAR(20) DEFAULT 'Normal';
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS due_date TIMESTAMP;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS assignment_instructions TEXT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS admin_notes TEXT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS clarification_message TEXT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS clarification_response TEXT;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS attachments JSONB DEFAULT '[]'::jsonb;
+      ALTER TABLE document_requests ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_deleted_at ON document_requests(deleted_at)`);
+
+    // Safely add foreign key for request_type_id if not exists
+    await pool.query(`
+      DO $$ BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'fk_document_requests_type'
+        ) THEN
+          ALTER TABLE document_requests
+            ADD CONSTRAINT fk_document_requests_type
+            FOREIGN KEY (request_type_id) REFERENCES document_request_types(id) ON DELETE SET NULL;
+        END IF;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_type_id ON document_requests(request_type_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_priority ON document_requests(priority)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_requests_resubmitted ON document_requests(is_resubmitted)`);
+
+    // Create document_request_history table
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS document_request_history (
+        id SERIAL PRIMARY KEY,
+        request_id INT NOT NULL REFERENCES document_requests(id) ON DELETE CASCADE,
+        from_status VARCHAR(50),
+        to_status VARCHAR(50) NOT NULL,
+        changed_by INT REFERENCES users(id) ON DELETE SET NULL,
+        action_name VARCHAR(100) NOT NULL,
+        user_facing_message TEXT,
+        internal_notes TEXT,
+        metadata JSONB DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_req_history_request_id ON document_request_history(request_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_req_history_created_at ON document_request_history(created_at)`);
+
+    // Seed default document_request_types if table empty
+    const [typeCount] = await pool.query(`SELECT COUNT(*) as count FROM document_request_types`);
+    if (parseInt(typeCount[0]?.count || 0) === 0) {
+      console.log('[db] Seeding default document request types...');
+      await pool.query(`
+        INSERT INTO document_request_types (name, code, category, description, fields)
+        VALUES
+          (
+            'Academic Transcript',
+            'ACADEMIC_TRANSCRIPT',
+            'Academic',
+            'Official academic transcript detailing coursework, grades, and cumulative GPA.',
+            '[
+              {"name": "academic_year", "label": "Academic Year", "type": "text", "required": true, "placeholder": "e.g. 2024/2025"},
+              {"name": "semester", "label": "Semester", "type": "select", "required": true, "options": ["Semester 1", "Semester 2", "Summer Session", "Full Academic Year"]},
+              {"name": "purpose", "label": "Purpose of Request", "type": "text", "required": true, "placeholder": "e.g. Graduate School Application, Employment"},
+              {"name": "copies", "label": "Number of Copies", "type": "number", "required": true, "defaultValue": 1},
+              {"name": "additional_info", "label": "Additional Information / Instructions", "type": "textarea", "required": false, "placeholder": "Optional specific notes for the registrar..."}
+            ]'::jsonb
+          ),
+          (
+            'Enrollment Certificate',
+            'ENROLLMENT_CERT',
+            'Academic',
+            'Official verification of active student enrollment status for visas, insurance, or banking.',
+            '[
+              {"name": "academic_year", "label": "Academic Year", "type": "text", "required": true, "placeholder": "e.g. 2024/2025"},
+              {"name": "purpose", "label": "Purpose of Request", "type": "text", "required": true, "placeholder": "e.g. Visa renewal, health insurance, bank account"},
+              {"name": "addressee", "label": "Addressed To (Organization / Embassy)", "type": "text", "required": false, "placeholder": "e.g. Embassy of Germany / Commercial Bank"},
+              {"name": "additional_info", "label": "Additional Information", "type": "textarea", "required": false}
+            ]'::jsonb
+          ),
+          (
+            'Student Confirmation Letter',
+            'STUDENT_CONFIRMATION',
+            'Academic',
+            'Official letter confirming student standing, major, and expected graduation.',
+            '[
+              {"name": "current_level", "label": "Current Year / Level", "type": "select", "required": true, "options": ["Year 1 (Freshman)", "Year 2 (Sophomore)", "Year 3 (Junior)", "Year 4 (Senior)", "Postgraduate"]},
+              {"name": "purpose", "label": "Purpose of Request", "type": "text", "required": true, "placeholder": "e.g. Internship application, scholarship"},
+              {"name": "expected_graduation", "label": "Expected Graduation Date", "type": "text", "required": false, "placeholder": "e.g. June 2026"},
+              {"name": "additional_info", "label": "Additional Information", "type": "textarea", "required": false}
+            ]'::jsonb
+          ),
+          (
+            'Graduation Certificate',
+            'GRADUATION_CERT',
+            'Academic',
+            'Official document certifying degree completion and graduation.',
+            '[
+              {"name": "graduation_year", "label": "Graduation Year", "type": "text", "required": true, "placeholder": "e.g. 2024"},
+              {"name": "degree_program", "label": "Degree / Faculty", "type": "text", "required": true, "placeholder": "e.g. B.Sc. in Computer Science"},
+              {"name": "purpose", "label": "Purpose of Request", "type": "text", "required": true, "placeholder": "e.g. Employment verification"},
+              {"name": "additional_info", "label": "Additional Information", "type": "textarea", "required": false}
+            ]'::jsonb
+          ),
+          (
+            'Employment Certificate',
+            'EMPLOYMENT_CERT',
+            'Employment',
+            'Official certificate verifying employment period, title, and organization affiliation.',
+            '[
+              {"name": "employment_period", "label": "Employment Period", "type": "text", "required": true, "placeholder": "e.g. March 2022 – Present"},
+              {"name": "purpose", "label": "Purpose of Request", "type": "text", "required": true, "placeholder": "e.g. Loan application, immigration, work permit"},
+              {"name": "addressee", "label": "Addressed To (Optional)", "type": "text", "required": false, "placeholder": "e.g. To Whom It May Concern"},
+              {"name": "additional_info", "label": "Additional Information", "type": "textarea", "required": false}
+            ]'::jsonb
+          ),
+          (
+            'Salary Certificate',
+            'SALARY_CERT',
+            'Employment',
+            'Official statement of remuneration, salary breakdown, and allowances.',
+            '[
+              {"name": "bank_name", "label": "Bank / Financial Institution", "type": "text", "required": true, "placeholder": "e.g. Commercial Bank of Ethiopia"},
+              {"name": "purpose", "label": "Purpose of Request", "type": "text", "required": true, "placeholder": "e.g. Personal loan, mortgage application"},
+              {"name": "include_allowances", "label": "Include Allowances / Bonus", "type": "select", "required": true, "options": ["Yes (Full Breakdown)", "Base Salary Only"]},
+              {"name": "additional_info", "label": "Additional Information", "type": "textarea", "required": false}
+            ]'::jsonb
+          )
+        ON CONFLICT (code) DO NOTHING;
+      `);
+      console.log('[db] ✓ Document request types seeded');
+    }
+    console.log('[db] ✓ Workflow B document request tables ready');
+
+    // Ensure all existing document requests have their authentic registered recipient identity (never placeholder or Abebe Kebede)
+    try {
+      await pool.query(`
+        UPDATE document_requests dr
+        SET requester_name = u.full_name, requester_email = u.email
+        FROM users u
+        WHERE dr.user_id = u.id 
+          AND (dr.requester_name = 'Abebe Kebede' OR dr.requester_name ILIKE '%kebede%' OR dr.requester_name IS NULL);
+
+        UPDATE notifications n
+        SET message = REPLACE(n.message, 'Abebe Kebede', u.full_name)
+        FROM users u
+        WHERE n.sender_id = u.id AND n.message LIKE '%Abebe Kebede%';
+
+        -- Link registered users to their employee record or seed verified profile in employees table
+        INSERT INTO employees (employee_id, full_name, department, position, salary, email, hire_date, status)
+        SELECT 
+          COALESCE(u.employee_id, 'EMP' || LPAD(u.id::text, 3, '0')),
+          u.full_name,
+          'General',
+          'Registered Member',
+          5000.00,
+          u.email,
+          CURRENT_DATE,
+          'active'
+        FROM users u
+        WHERE u.email IS NOT NULL 
+          AND NOT EXISTS (SELECT 1 FROM employees e WHERE LOWER(e.email) = LOWER(u.email))
+        ON CONFLICT DO NOTHING;
+
+        -- Update users.employee_id from employees matching by email
+        UPDATE users u
+        SET employee_id = e.employee_id
+        FROM employees e
+        WHERE LOWER(u.email) = LOWER(e.email) AND (u.employee_id IS NULL OR u.employee_id = '');
+      `);
+      console.log('[db] ✓ Recipient identity synchronization and historical cleanup applied');
+    } catch (cleanupErr) {
+      console.warn('[db] Recipient cleanup notice:', cleanupErr.message);
+    }
 
     console.log('[db] PostgreSQL schema ensured successfully');
   } catch (err) {
