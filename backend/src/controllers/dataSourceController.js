@@ -117,10 +117,11 @@ async function fetchRecordById(table, recordId) {
   console.log('[dataSources] fetchRecordById called - table:', table, 'recordId:', recordId);
   
   // Check if table exists using pg_tables
-  const { rows: tableCheck } = await pool.query(
+  const rawTableCheck = await pool.query(
     `SELECT EXISTS (SELECT FROM pg_tables WHERE schemaname = 'public' AND tablename = $1) as exists`,
     [table]
   );
+  const tableCheck = Array.isArray(rawTableCheck) ? rawTableCheck[0] : (rawTableCheck?.rows || []);
   console.log('[dataSources] Table exists check:', tableCheck[0]?.exists);
   
   if (!tableCheck || !tableCheck[0]?.exists || SYSTEM_TABLES.has(table)) {
@@ -128,10 +129,11 @@ async function fetchRecordById(table, recordId) {
     throw new Error(`Invalid data source table: ${table}`);
   }
 
-  const { rows: columns } = await pool.query(
+  const rawColumns = await pool.query(
     `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1`,
     [table]
   );
+  const columns = Array.isArray(rawColumns) ? rawColumns[0] : (rawColumns?.rows || []);
   const columnNames = (columns || []).map((c) => c.column_name);
   console.log('[dataSources] Columns:', columnNames);
   
@@ -139,7 +141,8 @@ async function fetchRecordById(table, recordId) {
   const lookupColumn = columnNames.includes(businessKeyColumn) ? businessKeyColumn : 'id';
   console.log('[dataSources] Using lookup column:', lookupColumn);
 
-  const { rows } = await pool.query(`SELECT * FROM "${table}" WHERE "${lookupColumn}" = $1 LIMIT 1`, [recordId]);
+  const rawRows = await pool.query(`SELECT * FROM "${table}" WHERE "${lookupColumn}" = $1 LIMIT 1`, [recordId]);
+  const rows = Array.isArray(rawRows) ? rawRows[0] : (rawRows?.rows || []);
   console.log('[dataSources] Query returned', rows?.length || 0, 'rows');
   
   if (rows && rows.length > 0) {
