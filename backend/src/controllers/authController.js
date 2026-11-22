@@ -31,7 +31,7 @@ async function login(req, res) {
 
   try {
     const [rows] = await pool.query(
-      'SELECT id, email, password_hash, full_name, role, phone, avatar_url, is_active FROM users WHERE email = ? LIMIT 1',
+      'SELECT id, email, password_hash, full_name, role, phone, employee_id, avatar_url, is_active FROM users WHERE email = ? LIMIT 1',
       [email]
     );
 
@@ -70,6 +70,7 @@ async function login(req, res) {
           full_name: user.full_name,
           role: user.role,
           phone: user.phone,
+          employee_id: user.employee_id || null,
           // Persisted profile photo — included on login itself (not just /auth/me) so the
           // sidebar shows the user's saved avatar immediately after logging back in,
           // instead of briefly falling back to initials until the next /me refresh.
@@ -93,11 +94,24 @@ async function login(req, res) {
 async function me(req, res) {
   try {
     const [[user]] = await pool.query(
-      'SELECT id, email, full_name, role, phone, avatar_url, is_active FROM users WHERE id = ?',
+      'SELECT id, email, full_name, role, phone, employee_id, avatar_url, is_active FROM users WHERE id = ?',
       [req.user.id]
     );
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+    // If employee_id is not set, try to resolve it from the employees table by email
+    if (!user.employee_id && user.email) {
+      try {
+        const [[emp]] = await pool.query(
+          'SELECT employee_id FROM employees WHERE LOWER(email) = ? LIMIT 1',
+          [user.email.toLowerCase()]
+        );
+        if (emp && emp.employee_id) {
+          user.employee_id = emp.employee_id;
+          await pool.query('UPDATE users SET employee_id = ? WHERE id = ?', [emp.employee_id, user.id]).catch(() => {});
+        }
+      } catch (_) {}
     }
     return res.status(200).json({ success: true, message: 'Current user fetched.', data: user });
   } catch (err) {
