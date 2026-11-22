@@ -14,6 +14,13 @@
   --bg-subtle:        #F8FAFC;
   --bg-muted:         #F1F5F9;
 
+  /* Aliases for universal theme compatibility */
+  --bg-primary:       var(--bg-base);
+  --bg-secondary:     var(--bg-surface);
+  --bg-tertiary:      var(--bg-subtle);
+  --border-color:     var(--border);
+  --primary:          var(--brand);
+
   /* Text — Slate */
   --text-primary:     #0F172A;
   --text-secondary:   #64748B;
@@ -79,6 +86,13 @@
   --bg-raised:        #1A2536;
   --bg-subtle:        #1A2536;
   --bg-muted:         #1F2B3E;
+
+  /* Aliases for universal theme compatibility */
+  --bg-primary:       var(--bg-base);
+  --bg-secondary:     var(--bg-surface);
+  --bg-tertiary:      var(--bg-subtle);
+  --border-color:     var(--border);
+  --primary:          var(--brand);
 
   /* Text — Clean Neutral & High Contrast */
   --text-primary:     #F1F5F9;
@@ -915,6 +929,23 @@ input::-ms-clear {
   background: var(--bg-base);
 }
 .app-main.sidebar-collapsed { margin-left: 0; }
+.recipient-main {
+  margin-left: 0 !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-height: 100vh !important;
+}
+.recipient-main .navbar {
+  left: 0 !important;
+  right: 0 !important;
+  width: 100% !important;
+}
+.recipient-content {
+  padding: 20px 24px !important;
+  max-width: 1320px !important;
+  margin: 0 auto !important;
+  width: 100% !important;
+}
 
 /* ============================================================
    NAVBAR
@@ -3227,3 +3258,42 @@ h3 { font-size: clamp(0.9rem, 2.2vw, 1.05rem); }
   :root { --sidebar-width: 260px; }
   body { font-size: 17px; }
 }
+
+/* ── Recipient Shell & Full-Width Layout (No Sidebar) ──────────────── */
+.recipient-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  width: 100%;
+  background: var(--bg-base);
+}
+
+.recipient-main {
+  margin-left: 0 !important;
+  width: 100% !important;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.recipient-main .navbar {
+  left: 0 !important;
+  right: 0 !important;
+  width: 100% !important;
+}
+
+.recipient-content {
+  flex: 1;
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 20px;
+  box-sizing: border-box;
+}
+
+@media (min-width: 768px) {
+  .recipient-content {
+    padding: 28px 32px;
+  }
+}
+
