@@ -133,6 +133,7 @@ async function markHandDelivered(req, res) {
       `UPDATE generated_docs SET status = 'delivered' WHERE id = ?`,
       [id]
     );
+    await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [id]).catch(() => {});
     await recordAudit({ userId: req.user.id, docId: Number(id), action: 'DELIVER', details: { event: 'hand_delivered' }, req });
     return res.status(200).json({ success: true, message: 'Marked as hand-delivered.' });
   } catch (err) {
