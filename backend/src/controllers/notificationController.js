@@ -329,6 +329,7 @@ async function getNotifications(req, res) {
          LEFT JOIN document_requests dr ON dr.id = n.request_id
          WHERE n.user_id = $1
            AND (n.is_dismissed IS FALSE OR n.is_dismissed IS NULL)
+           AND (dr.deleted_at IS NULL OR n.request_id IS NULL)
          ORDER BY n.created_at DESC
          LIMIT 30`,
         [req.user.id]

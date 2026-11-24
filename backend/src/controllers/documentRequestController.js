@@ -2245,15 +2245,35 @@ async function updateRecipientRequest(req, res) {
     const updatedEmployeeId = cleanEmployeeId || dr.employee_id;
     const updatedPurpose = cleanPurpose || dr.purpose;
 
+    let updatedVerifiedProfile = dr.verified_profile;
+    if (typeof updatedVerifiedProfile === 'string') {
+      try {
+        updatedVerifiedProfile = JSON.parse(updatedVerifiedProfile);
+      } catch (_) {}
+    }
+    if (updatedVerifiedProfile && typeof updatedVerifiedProfile === 'object') {
+      updatedVerifiedProfile.employee_id = updatedEmployeeId;
+    }
+
     await pool.query(
       `UPDATE document_requests
        SET document_type = ?,
            employee_id = ?,
            purpose = ?,
+           verified_profile = ?,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [updatedDocType, updatedEmployeeId, updatedPurpose, id]
+      [updatedDocType, updatedEmployeeId, updatedPurpose, JSON.stringify(updatedVerifiedProfile), id]
     );
+
+    // Keep active in-system notifications synchronized with the updated request details
+    const updatedNotifMessage = `Registered Recipient Name: ${dr.requester_name}\nStudent/Employee ID: ${updatedEmployeeId}\nRequested Document Type: ${updatedDocType}\nRequest Description: ${updatedPurpose}\nRequest ID: ${dr.request_number}`;
+    await pool.query(
+      `UPDATE notifications
+       SET message = ?
+       WHERE request_id = ?`,
+      [updatedNotifMessage, id]
+    ).catch(() => {});
 
     await recordRequestHistory({
       requestId: id,
@@ -2340,6 +2360,14 @@ async function deleteRequest(req, res) {
        WHERE id = ?`,
       [newStatus, id]
     );
+
+    // Dismiss and mark read any pending in-system notifications for this request so it is immediately removed from alerts
+    await pool.query(
+      `UPDATE notifications 
+       SET is_dismissed = TRUE, is_read = TRUE 
+       WHERE request_id = ?`,
+      [id]
+    ).catch(() => {});
 
     await recordRequestHistory({
       requestId: id,

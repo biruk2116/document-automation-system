@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { useAuth } from '../hooks/useAuth';
+import { ROLES } from '../utils/roles';
 import { templateService, documentService } from '../services/templateService';
 import { signatureService, deliveryService } from '../services/workflowService';
+import { documentRequestService } from '../services/documentRequestService';
 import { useToast } from '../hooks/useToast';
 import TemplateViewer from '../components/templates/TemplateViewer';
 import ApproverSelectModal from '../components/common/ApproverSelectModal';
 import BulkGenerationPanel from './BulkGenerationPanel';
+import { IconGenerate, IconClose } from '../components/common/ActionIcons';
 
 const MODES = [
   {
@@ -216,6 +220,7 @@ function ResubmitPanel({ resubmitDoc, onDone, onCancel }) {
  * navigation state — that mode replaces this generation UI entirely.
  */
 export default function MyDocumentsPage() {
+  const { user } = useAuth();
   const { showToast } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
@@ -225,6 +230,9 @@ export default function MyDocumentsPage() {
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [mode, setMode] = useState('single');
+
+  // Active Request context (when initiated from Super Admin Review or navigation)
+  const [activeRequest, setActiveRequest] = useState(location.state?.activeRequest || null);
 
   // Single-record mode state.
   const [recordId, setRecordId] = useState('');
@@ -244,10 +252,35 @@ export default function MyDocumentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const handleSelectRequestToGenerate = (r) => {
+    setActiveRequest(r);
+    // Step 1: Select matching document type if exists
+    if (r.template_id) {
+      setSelectedTemplateId(String(r.template_id));
+    } else if (r.document_type && templates.length > 0) {
+      const match = templates.find((t) =>
+        t.name.toLowerCase().includes(r.document_type.toLowerCase()) ||
+        r.document_type.toLowerCase().includes(t.name.toLowerCase())
+      );
+      if (match) setSelectedTemplateId(String(match.id));
+    }
+    // Pre-fill record ID from employee_id or verified_profile
+    const empId = r.employee_id || r.verified_profile?.employee_id || '';
+    if (empId) setRecordId(empId);
+    setPreviewData(null);
+  };
+
+  useEffect(() => {
+    if (location.state?.activeRequest && templates.length > 0) {
+      handleSelectRequestToGenerate(location.state.activeRequest);
+    }
+  }, [location.state, templates]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const handleTemplateChange = (id) => {
     setSelectedTemplateId(id);
     setMode('single');
-    setRecordId('');
+    const empId = activeRequest?.employee_id || activeRequest?.verified_profile?.employee_id || '';
+    setRecordId(empId);
     setPreviewData(null);
   };
 
@@ -279,7 +312,11 @@ export default function MyDocumentsPage() {
     if (!selectedTemplateId || !recordId) return;
     setGenerating(true);
     try {
-      const res = await documentService.generate({ template_id: selectedTemplateId, record_id: recordId });
+      const payload = { template_id: selectedTemplateId, record_id: recordId };
+      if (activeRequest) {
+        payload.request_id = activeRequest.id;
+      }
+      const res = await documentService.generate(payload);
       showToast(res.message || 'Document generated.', 'success');
       // Mandatory next step: pick who approves it. Opens immediately — the document
       // is unusable (can't be approved, rejected, or e-signed) until this happens.
@@ -318,6 +355,69 @@ export default function MyDocumentsPage() {
   return (
     <div className="my-documents-page">
       <h1>Generate a Document</h1>
+
+      {/* Active Request Selection Banner */}
+      {activeRequest && (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 12,
+            background: 'var(--bg-secondary)',
+            border: '1px solid var(--border-color)',
+            borderLeft: '3px solid var(--primary)',
+            borderRadius: 8,
+            padding: '12px 18px',
+            marginBottom: 20,
+            boxShadow: 'var(--shadow-sm)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+            <span style={{ color: 'var(--primary)', marginTop: 2, display: 'flex', alignItems: 'center' }}>
+              <IconGenerate size={16} strokeWidth={2} />
+            </span>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)' }}>
+                Fulfilling Request <strong style={{ fontFamily: 'monospace' }}>{activeRequest.request_number}</strong> for {activeRequest.requester_name}
+                {activeRequest.requester_email && (
+                  <span style={{ color: 'var(--text-secondary)', fontWeight: 400, marginLeft: 6 }}>
+                    ({activeRequest.requester_email})
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                Requested Type: <strong style={{ color: 'var(--text-primary)' }}>{activeRequest.document_type || activeRequest.purpose}</strong>
+                {activeRequest.employee_id && (
+                  <span> · Student/Employee ID: <strong style={{ fontFamily: 'monospace', color: 'var(--primary)' }}>{activeRequest.employee_id}</strong></span>
+                )}
+                <span> — Select any active template below to generate and link document.</span>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setActiveRequest(null);
+              setRecordId('');
+              setPreviewData(null);
+            }}
+            style={{
+              fontSize: '0.78rem',
+              padding: '5px 11px',
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+            }}
+          >
+            <IconClose size={12} strokeWidth={2.5} />
+            <span>Clear Context</span>
+          </button>
+        </div>
+      )}
 
       {templatesLoaded && templates.length === 0 && (
         <p className="approver-required-banner" style={{ display: 'block' }}>

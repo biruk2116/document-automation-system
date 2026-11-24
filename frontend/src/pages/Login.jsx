@@ -11,6 +11,7 @@ function defaultRouteForRole(role) {
     case ROLES.SUPER_ADMIN:
     case ROLES.SYSTEM_ADMIN: return '/templates';
     case ROLES.APPROVER:     return '/approvals';
+    case ROLES.RECIPIENT:    return '/my-requests';
     default:                 return '/documents';
   }
 }

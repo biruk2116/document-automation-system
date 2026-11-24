@@ -7,6 +7,7 @@ const ROLE_OPTIONS = [
   { value: 'system_admin', label: 'System Admin' },
   { value: 'generator',    label: 'Document Generator' },
   { value: 'approver',     label: 'Approver' },
+  { value: 'recipient',    label: 'Recipient (External User)' },
 ];
 
 const ROLE_LABELS = {
@@ -17,7 +18,7 @@ const ROLE_LABELS = {
   recipient: 'Recipient',
 };
 
-const emptyForm = { email: '', full_name: '', role: 'generator', phone: '' };
+const emptyForm = { email: '', full_name: '', role: 'generator' };
 
 // Resolve a stored avatar_url (which may be a relative path like /uploads/avatars/...)
 // to a browser-loadable URL by prepending the backend origin.
@@ -63,6 +64,7 @@ export default function UserManagementPage() {
   const [statusBusyId, setStatusBusyId] = useState(null);
   const [deleteBusyId, setDeleteBusyId] = useState(null);
   const [pendingDelete, setPendingDelete] = useState(null); // user awaiting delete confirmation
+  const [createdWelcomeInfo, setCreatedWelcomeInfo] = useState(null); // for showing generated set-password link
   const [search, setSearch] = useState('');
 
   const load = async () => {
@@ -87,6 +89,13 @@ export default function UserManagementPage() {
     try {
       const res = await userService.create(form);
       showToast(res.message || 'User created.', 'success');
+      if (res.data?.setPasswordUrl) {
+        setCreatedWelcomeInfo({
+          email: form.email,
+          name: form.full_name,
+          url: res.data.setPasswordUrl,
+        });
+      }
       setForm(emptyForm);
       setShowForm(false);
       load();
@@ -168,10 +177,7 @@ export default function UserManagementPage() {
               {ROLE_OPTIONS.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
             </select>
           </div>
-          <div className="form-field">
-            <label htmlFor="new-phone">Phone (optional)</label>
-            <input id="new-phone" value={form.phone} onChange={handleChange('phone')} />
-          </div>
+
           <p style={{ margin: '0 0 12px', fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
             A welcome email with a <strong>set-password link</strong> will be sent automatically to the address above.
             No password needs to be entered here.
@@ -180,6 +186,62 @@ export default function UserManagementPage() {
             {submitting ? 'Creating…' : 'Create Account & Send Welcome Email'}
           </button>
         </form>
+      )}
+
+      {createdWelcomeInfo && (
+        <div style={{
+          marginBottom: 24,
+          padding: 16,
+          borderRadius: 8,
+          background: 'rgba(59, 130, 246, 0.08)',
+          border: '1px solid rgba(59, 130, 246, 0.3)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ color: 'var(--text-primary)', fontSize: '0.92rem' }}>
+              Account Created for {createdWelcomeInfo.name} ({createdWelcomeInfo.email})
+            </strong>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => setCreatedWelcomeInfo(null)}
+              style={{ padding: '2px 8px', fontSize: '0.78rem' }}
+            >
+              Dismiss
+            </button>
+          </div>
+          <p style={{ margin: 0, fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
+            A welcome email with password-setup link was dispatched. You can also copy the secure setup link directly:
+          </p>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 }}>
+            <input
+              type="text"
+              readOnly
+              value={createdWelcomeInfo.url}
+              style={{
+                flex: 1,
+                fontSize: '0.82rem',
+                padding: '6px 10px',
+                borderRadius: 4,
+                border: '1px solid var(--border-color)',
+                background: 'var(--bg-secondary)',
+              }}
+            />
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => {
+                navigator.clipboard.writeText(createdWelcomeInfo.url);
+                showToast('Password setup link copied to clipboard!', 'success');
+              }}
+              style={{ whiteSpace: 'nowrap' }}
+            >
+              Copy Link
+            </button>
+          </div>
+        </div>
       )}
 
       <div className="user-management-card">
@@ -217,7 +279,9 @@ export default function UserManagementPage() {
                     <div className="user-row-identity">
                       <UserRowAvatar user={u} />
                       <div className="user-row-identity-text">
-                        <div className="user-row-name">{u.full_name}</div>
+                        <div className="user-row-name">
+                          {u.full_name}
+                        </div>
                         <div className="user-row-email">{u.email}</div>
                       </div>
                     </div>

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { notificationService } from '../../services/notificationService';
-import { signatureService } from '../../services/workflowService';
 import { useToast } from '../../hooks/useToast';
 import { useAuth } from '../../hooks/useAuth';
 
 const LABELS = {
+  request_alert: 'Document Request Alert',
   awaiting_your_signature: 'Awaiting your signature',
   your_document_approved: 'Your document was approved',
   your_document_rejected: 'Your document was rejected',
@@ -19,11 +19,6 @@ const LABELS = {
   password_reset_completed_notify: 'Your password was successfully updated',
 };
 
-/** Notification bell rendered as a crisp inline SVG (was previously the 🔔 emoji,
- *  which renders inconsistently across OS/browser emoji sets). currentColor lets
- *  it inherit .notif-bell-btn's color so hover/active states keep working via CSS.
- *  Rounder silhouette with a soft duotone fill — the same "friendly, slightly
- *  filled outline" look as YouTube's bell rather than a thin technical stroke. */
 function BellIcon({ ringing }) {
   return (
     <svg
@@ -54,14 +49,11 @@ function BellIcon({ ringing }) {
   );
 }
 
-/** Admins see rejection notifications for documents they didn't generate too
- * (both Admins + the generator get told a doc was rejected) — the label needs
- * to read differently in that case since it isn't literally "your" document. */
 function labelFor(n, currentUserId) {
   if (n.notification_type === 'your_document_rejected' && n.generated_by !== currentUserId) {
     return 'A document was rejected';
   }
-  return LABELS[n.notification_type] || n.notification_type;
+  return LABELS[n.notification_type] || (n.request_number ? `Request ${n.request_number}` : 'Notification');
 }
 
 export default function NotificationsBell() {
@@ -70,24 +62,25 @@ export default function NotificationsBell() {
   const navigate = useNavigate();
   const [notifications, setNotifications] = useState([]);
   const [open, setOpen] = useState(false);
-  const [openingId, setOpeningId] = useState(null);
-  const [viewerDoc, setViewerDoc] = useState(null); // { url, title }
+  const [markingAll, setMarkingAll] = useState(false);
   const wrapRef = useRef(null);
-  const objectUrlRef = useRef(null);
 
-  // The ring only ever shows notifications that haven't been opened yet — once a
-  // document has been clicked it's considered handled and drops out of the list
-  // entirely (not just greyed out), so the badge count and the list always agree.
   const unreadNotifications = notifications.filter((n) => !n.is_read);
   const unreadCount = unreadNotifications.length;
 
   const load = () => {
-    notificationService.getAll().then((res) => setNotifications(res.data)).catch(() => {});
+    notificationService.getAll()
+      .then((res) => {
+        if (Array.isArray(res.data)) {
+          setNotifications(res.data);
+        }
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
     load();
-    // Poll every 8s so notifications appear promptly, and refresh on focus / custom event
+    // Real-time polling every 8-10 seconds
     const interval = setInterval(load, 8000);
     const onFocus = () => load();
     const onRefresh = () => load();
@@ -108,85 +101,97 @@ export default function NotificationsBell() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Release the blob URL whenever the viewer closes or the component unmounts,
-  // so we don't leak memory across repeated opens.
-  useEffect(() => {
-    return () => {
-      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
-    };
-  }, []);
-
-  const closeViewer = () => {
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
-      objectUrlRef.current = null;
+  const handleDismissNotification = async (e, n) => {
+    e.stopPropagation();
+    // Optimistic removal from state
+    setNotifications((prev) =>
+      prev.filter((item) => !(item.id === n.id && item.notification_type === n.notification_type))
+    );
+    try {
+      if (n.notification_type === 'request_alert' || typeof n.id === 'number') {
+        await notificationService.dismissById(n.id);
+      } else {
+        await notificationService.dismiss(n.notification_type, n.id);
+      }
+    } catch {
+      // Non-fatal
     }
-    setViewerDoc(null);
   };
 
-  /**
-   * All notifications (approval requests, approved/rejected docs, and ownership
-   * confirmations/rejections) deep-link to the appropriate management page rather
-   * than opening a PDF viewer inline.
-   *
-   * - Approval requests ("awaiting your signature"): Navigate to /approvals with
-   *   ?open=<signatureRequestId> so the exact card is highlighted.
-   * - Generator notifications ("your document was approved/rejected"): Navigate
-   *   to /document-tracking?doc=<docId> to show the card.
-   * - Ownership-rejected: Navigate to /document-tracking?doc=<docId>&action=view_rejection
-   *   so the rejection banner is shown inline.
-   */
+  const handleMarkAsRead = async (e, n) => {
+    e.stopPropagation();
+    try {
+      // Optimistic update
+      setNotifications((prev) =>
+        prev.map((item) =>
+          item.id === n.id && item.notification_type === n.notification_type
+            ? { ...item, is_read: true }
+            : item
+        )
+      );
+
+      if (n.notification_type === 'request_alert' || typeof n.id === 'number') {
+        await notificationService.markReadById(n.id);
+      } else {
+        await notificationService.markRead(n.notification_type, n.id);
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleMarkAllAsRead = async () => {
+    setMarkingAll(true);
+    try {
+      setNotifications((prev) => prev.map((item) => ({ ...item, is_read: true })));
+      await notificationService.markAllRead();
+      showToast('All notifications marked as read.', 'success');
+    } catch (err) {
+      showToast('Could not mark all as read.', 'error');
+    } finally {
+      setMarkingAll(false);
+    }
+  };
+
   const handleOpenNotification = async (n) => {
     try {
-      // Close dropdown first
       setOpen(false);
+      const isAdmin = user?.role === 'super_admin' || user?.role === 'system_admin';
 
-      // Navigate to the exact part of the notification, just like the email notification link
-      if (n.target_url) {
-        navigate(n.target_url);
+      // Direct document request navigation — navigate directly to full review page
+      if (n.request_id) {
+        navigate(isAdmin ? `/admin/document-requests/${n.request_id}` : `/my-requests/${n.request_id}`);
+      } else if (n.target_url) {
+        if (n.target_url.includes('/admin/document-requests?request=')) {
+          const reqId = n.target_url.split('?request=')[1];
+          navigate(isAdmin ? `/admin/document-requests/${reqId}` : `/my-requests/${reqId}`);
+        } else if (n.target_url.startsWith('/admin/document-requests/')) {
+          const reqId = n.target_url.replace('/admin/document-requests/', '');
+          navigate(isAdmin ? `/admin/document-requests/${reqId}` : `/my-requests/${reqId}`);
+        } else {
+          navigate(n.target_url);
+        }
       } else if (n.notification_type === 'password_reset_requested_notify' || n.notification_type === 'password_reset_completed_notify') {
-        // System notifications — no document navigation needed
+        // System notifications
       } else if (n.notification_type === 'your_document_rejected' || n.notification_type === 'your_document_approved') {
         if (n.notify_token) {
           navigate(`/document-view/${encodeURIComponent(n.notify_token)}`);
         } else if (n.doc_id) {
           navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}&action=view_rejection`);
-        } else {
-          showToast('Unable to navigate: Missing document ID', 'error');
-          return;
         }
       } else if (n.notification_type === 'recipient_response_notify' || n.notification_type === 'recipient_signed_notify' || n.notification_type === 'delivery_confirmed_notify') {
-        if (!n.doc_id) {
-          showToast('Unable to navigate: Missing document ID', 'error');
-          return;
-        }
-        navigate(`/workflow-result?doc=${encodeURIComponent(n.doc_id)}`);
+        if (n.doc_id) navigate(`/workflow-result?doc=${encodeURIComponent(n.doc_id)}`);
       } else if (n.notification_type === 'awaiting_your_signature') {
-        if (!n.signature_request_id && !n.id) {
-          showToast('Unable to navigate: Missing approval request ID', 'error');
-          return;
-        }
-        // Use signature_request_id if available, fallback to id
         const requestId = n.signature_request_id || n.id;
         navigate(`/approvals?open=${encodeURIComponent(requestId)}`);
       } else if (n.notification_type === 'ownership_rejected_notify') {
-        if (!n.doc_id) {
-          showToast('Unable to navigate: Missing document ID', 'error');
-          return;
-        }
-        navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}&action=view_rejection`);
-      } else {
-        if (!n.doc_id) {
-          showToast('Unable to navigate: Missing document ID', 'error');
-          return;
-        }
+        if (n.doc_id) navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}&action=view_rejection`);
+      } else if (n.doc_id) {
         navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}`);
       }
 
-      // Mark as read AFTER successful navigation setup
-      const wasUnread = !n.is_read;
-      if (wasUnread) {
-        // Optimistically mark as read in local state
+      // Mark as read
+      if (!n.is_read) {
         setNotifications((prev) =>
           prev.map((item) =>
             item.id === n.id && item.notification_type === n.notification_type
@@ -194,12 +199,11 @@ export default function NotificationsBell() {
               : item
           )
         );
-        
-        // Mark as read in backend
-        notificationService.markRead(n.notification_type, n.id).catch((err) => {
-          console.error('Failed to mark notification as read:', err);
-          // Non-fatal: worst case it reappears on the next poll
-        });
+        if (n.notification_type === 'request_alert' || typeof n.id === 'number') {
+          notificationService.markReadById(n.id).catch(() => {});
+        } else {
+          notificationService.markRead(n.notification_type, n.id).catch(() => {});
+        }
       }
     } catch (error) {
       console.error('Error handling notification click:', error);
@@ -208,7 +212,7 @@ export default function NotificationsBell() {
   };
 
   return (
-    <div className="notif-bell-wrap" ref={wrapRef}>
+    <div className="notif-bell-wrap" ref={wrapRef} style={{ position: 'relative' }}>
       <button
         type="button"
         className="notif-bell-btn"
@@ -221,111 +225,169 @@ export default function NotificationsBell() {
       </button>
 
       {open && (
-        <div className="notif-dropdown">
-          {unreadNotifications.length === 0 ? (
-            <div className="notif-empty">No new notifications.</div>
-          ) : (
-            unreadNotifications.map((n) => (
+        <div
+          className="notif-dropdown"
+          style={{
+            position: 'absolute',
+            right: 0,
+            top: 'calc(100% + 8px)',
+            width: 360,
+            maxHeight: 480,
+            overflowY: 'auto',
+            background: 'var(--bg-primary, #ffffff)',
+            borderRadius: 12,
+            boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.2), 0 8px 10px -6px rgba(0, 0, 0, 0.1)',
+            border: '1px solid var(--border-color, #e2e8f0)',
+            zIndex: 1200,
+            padding: 0,
+          }}
+        >
+          {/* Header */}
+          <div style={{
+            padding: '12px 16px',
+            borderBottom: '1px solid var(--border-color, #e2e8f0)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            background: 'var(--bg-secondary, #f8fafc)',
+            borderTopLeftRadius: 12,
+            borderTopRightRadius: 12,
+          }}>
+            <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary, #0f172a)' }}>
+              Notifications {unreadCount > 0 && `(${unreadCount} unread)`}
+            </div>
+            {unreadCount > 0 && (
               <button
                 type="button"
-                key={`${n.notification_type}-${n.id}`}
-                className="notif-item"
-                onClick={() => handleOpenNotification(n)}
-                disabled={openingId === n.id}
-                style={{ display: 'block', width: '100%', textAlign: 'left', cursor: 'pointer' }}
-                title={
-                  n.notification_type === 'awaiting_your_signature'
-                    ? 'Click to review and approve/reject'
-                    : n.notification_type === 'your_document_rejected'
-                    ? 'Click to review rejected document and edit & resubmit'
-                    : n.notification_type === 'your_document_approved'
-                    ? 'Click to review approved document and deliver'
-                    : n.notification_type === 'recipient_response_notify' || n.notification_type === 'recipient_signed_notify' || n.notification_type === 'delivery_confirmed_notify'
-                    ? 'Click to view submitted workflow result'
-                    : n.notification_type === 'ownership_rejected_notify'
-                    ? 'Click to review and edit & resubmit'
-                    : 'Click to view document'
-                }
+                onClick={handleMarkAllAsRead}
+                disabled={markingAll}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--primary, #2563eb)',
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
               >
-                <div>
-                  <span className="notif-dot" aria-hidden="true" />
-                  <b>{labelFor(n, user?.id)}</b>
-                </div>
-                <div>{n.doc_uuid}</div>
-                {n.notification_type === 'your_document_rejected' && (
-                  <div style={{ color: '#EF4444', fontSize: '0.78rem', marginTop: 2, fontWeight: 500 }}>
-                    → Review Rejection &amp; Resubmit
-                  </div>
-                )}
-                {n.notification_type === 'your_document_approved' && (
-                  <div style={{ color: '#16A34A', fontSize: '0.78rem', marginTop: 2, fontWeight: 500 }}>
-                    ✓ Approved &amp; Signed — Ready for delivery
-                  </div>
-                )}
-                {n.notification_type === 'awaiting_your_signature' && (
-                  <div style={{ color: '#D97706', fontSize: '0.78rem', marginTop: 2, fontWeight: 500 }}>
-                    → Review &amp; Sign
-                  </div>
-                )}
-                {n.notification_type === 'ownership_rejected_notify' && n.action_details && (() => {
-                  try {
-                    const details = typeof n.action_details === 'string' ? JSON.parse(n.action_details) : n.action_details;
-                    return details?.reason ? (
-                      <div style={{ color: '#EF4444', fontSize: '0.78rem', marginTop: 2 }}>
-                        Reason: {details.reason.length > 60 ? `${details.reason.slice(0, 60)}\u2026` : details.reason}
-                      </div>
-                    ) : null;
-                  } catch { return null; }
-                })()}
-                {n.notification_type === 'ownership_rejected_notify' && (
-                  <div style={{ color: 'var(--brand, #0856C3)', fontSize: '0.78rem', marginTop: 2, fontWeight: 500 }}>
-                    → Edit &amp; Resubmit
-                  </div>
-                )}
-                {n.notification_type === 'recipient_response_notify' && n.action_details && (() => {
-                  try {
-                    const details = typeof n.action_details === 'string' ? JSON.parse(n.action_details) : n.action_details;
-                    return details?.responsePreview ? (
-                      <div style={{ color: 'var(--text-primary)', fontSize: '0.78rem', marginTop: 2, fontStyle: 'italic' }}>
-                        "{details.responsePreview.length > 60 ? `${details.responsePreview.slice(0, 60)}\u2026` : details.responsePreview}"
-                      </div>
-                    ) : null;
-                  } catch { return null; }
-                })()}
-                {n.notification_type === 'recipient_signed_notify' && (
-                  <div style={{ color: '#16A34A', fontSize: '0.78rem', marginTop: 2, fontWeight: 500 }}>
-                    ✓ Digitally signed by recipient
-                  </div>
-                )}
-                {n.notification_type === 'document_delivered_notify' && (
-                  <div style={{ color: 'var(--brand, #0856C3)', fontSize: '0.78rem', marginTop: 2, fontWeight: 500 }}>
-                    → Document ready for your review
-                  </div>
-                )}
-                <div style={{ color: '#94A3B8', fontSize: '0.78rem', marginTop: 2 }}>
-                  {openingId === n.id ? 'Opening…' : new Date(n.timestamp).toLocaleString()}
-                </div>
+                {markingAll ? 'Marking…' : 'Mark all as read'}
               </button>
+            )}
+          </div>
+
+          {/* List items */}
+          {unreadNotifications.length === 0 ? (
+            <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-secondary, #64748b)', fontSize: '0.88rem' }}>
+              No new notifications.
+            </div>
+          ) : (
+            unreadNotifications.map((n) => (
+              <div
+                key={`${n.notification_type}-${n.id}`}
+                onClick={() => handleOpenNotification(n)}
+                style={{
+                  padding: '12px 16px',
+                  borderBottom: '1px solid var(--border-color, #f1f5f9)',
+                  cursor: 'pointer',
+                  transition: 'background 0.15s ease',
+                  background: 'var(--bg-primary, #ffffff)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  textAlign: 'left',
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-secondary, #f8fafc)'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--bg-primary, #ffffff)'; }}
+              >
+                {/* Top line: Sender and Status dot + Dismiss X Button */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary, #0f172a)' }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#2563eb', display: 'inline-block' }} />
+                    {n.sender_name ? `From: ${n.sender_name}` : labelFor(n, user?.id)}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary, #94a3b8)' }}>
+                      {new Date(n.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => handleDismissNotification(e, n)}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--text-secondary, #94a3b8)',
+                        cursor: 'pointer',
+                        padding: '2px 4px',
+                        fontSize: '0.85rem',
+                        lineHeight: 1,
+                        borderRadius: 4,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        transition: 'color 0.15s ease',
+                      }}
+                      onMouseEnter={(e) => { e.currentTarget.style.color = '#ef4444'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--text-secondary, #94a3b8)'; }}
+                      title="Dismiss notification permanently"
+                      aria-label="Dismiss notification"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                {/* Clean, concise notification item (Do not display request details inside dropdown) */}
+                {n.notification_type === 'request_alert' ? (
+                  <div>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-primary, #0f172a)' }}>
+                      New Document Request: <span style={{ color: 'var(--primary, #2563eb)' }}>{n.document_type || 'Official Document'}</span>
+                      {n.request_number && <span style={{ fontFamily: 'monospace', marginLeft: 4, fontWeight: 700 }}>({n.request_number})</span>}
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary, #64748b)', marginTop: 2 }}>
+                      Submitted by {n.requester_name || n.sender_name || 'Recipient'}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {(n.request_title || n.request_number || n.doc_uuid) && (
+                      <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--primary, #2563eb)' }}>
+                        {n.request_title ? `${n.request_title} ` : ''}
+                        {n.request_number ? `(${n.request_number})` : (n.doc_uuid || '')}
+                      </div>
+                    )}
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary, #475569)', lineHeight: 1.35 }}>
+                      {n.message || (n.notification_type === 'your_document_rejected' ? 'Your generated document was rejected.' : 'You have a document awaiting your action.')}
+                    </div>
+                  </>
+                )}
+
+                {/* Bottom navigation link and Mark as read (NO decision buttons) */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--primary, #2563eb)', fontWeight: 600 }}>
+                    → {n.notification_type === 'request_alert' ? (isAdmin ? 'Review Request in Full Page' : 'Track Request in Full Page') : 'Open'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => handleMarkAsRead(e, n)}
+                    style={{
+                      padding: '2px 8px',
+                      fontSize: '0.72rem',
+                      borderRadius: 4,
+                      border: '1px solid var(--border-color, #cbd5e1)',
+                      background: 'var(--bg-secondary, #f1f5f9)',
+                      color: 'var(--text-secondary, #475569)',
+                      cursor: 'pointer',
+                      fontWeight: 600,
+                    }}
+                    title="Mark this notification as read"
+                  >
+                    ✓ Mark read
+                  </button>
+                </div>
+              </div>
             ))
           )}
-        </div>
-      )}
-
-      {viewerDoc && (
-        <div className="modal-overlay" onClick={closeViewer}>
-          <div className="modal-panel modal-panel-wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>{viewerDoc.title}</h2>
-              <button type="button" className="modal-close-btn" onClick={closeViewer} title="Close">×</button>
-            </div>
-            <div className="modal-body" style={{ padding: 0 }}>
-              <iframe
-                src={viewerDoc.url}
-                title={viewerDoc.title}
-                className="notif-doc-frame"
-              />
-            </div>
-          </div>
         </div>
       )}
     </div>

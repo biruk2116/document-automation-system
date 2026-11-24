@@ -2,5 +2,9 @@ import { api } from './api';
 
 export const notificationService = {
   getAll: () => api.get('/notifications'),
-  markRead: (type, id) => api.post(`/notifications/${type}/${id}/read`),
+  markRead: (type, id) => (id ? api.post(`/notifications/${type}/${id}/read`) : api.post(`/notifications/${type}/read`)),
+  markReadById: (id) => api.patch(`/notifications/${id}/read`),
+  markAllRead: () => api.post('/notifications/mark-all-read'),
+  dismiss: (type, id) => (id ? api.post(`/notifications/${type}/${id}/dismiss`) : api.post(`/notifications/${type}/dismiss`)),
+  dismissById: (id) => api.post(`/notifications/${id}/dismiss`),
 };

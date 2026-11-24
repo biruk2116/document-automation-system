@@ -1,4 +1,4 @@
-import { NavLink } from 'react-router-dom';
+import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../../hooks/useAuth';
 import { ROLES, CAN_GENERATE_PDF } from '../../utils/roles';
 import SidebarUserMenu from './SidebarUserMenu';
@@ -12,10 +12,12 @@ import {
   IconSettings,
   IconExternalData,
   IconAudit,
+  IconDocumentRequests,
 } from './SidebarIcons';
 
 export default function Sidebar({ open, onClose }) {
   const { user } = useAuth();
+  const location = useLocation();
   if (!user) return null;
 
   const isSuperAdmin = user.role === ROLES.SUPER_ADMIN;
@@ -78,10 +80,34 @@ export default function Sidebar({ open, onClose }) {
           </NavLink>
         )}
 
+        {/* Generator Assigned Requests */}
+        {user.role === ROLES.GENERATOR && (
+          <NavLink to="/admin/document-requests" className="sidebar-link">
+            <IconDocumentRequests /> <span>Assigned Requests</span>
+          </NavLink>
+        )}
+
+        {/* User / Recipient Workflow: My Requests as the single active/main navigation item */}
+        {(user.role === ROLES.RECIPIENT || user.role === 'user') && (
+          <NavLink to="/my-requests" className="sidebar-link">
+            <IconDocumentRequests /> <span>My Requests</span>
+          </NavLink>
+        )}
+
+
+        {/* Administration */}
+        {isAdmin && (
+          <>
+            <div className="sidebar-section-label">Administration</div>
+            <NavLink to="/admin/document-requests" className="sidebar-link">
+              <IconDocumentRequests /> <span>Document Requests</span>
+            </NavLink>
+          </>
+        )}
+
         {/* Super admin only: Manage System Settings & DB Connections & Users (RBAC matrix row 1) */}
         {isSuperAdmin && (
           <>
-            <div className="sidebar-section-label">Administration</div>
             <NavLink to="/users" className="sidebar-link">
               <IconUsers /> <span>User Management</span>
             </NavLink>
