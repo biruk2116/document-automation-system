@@ -2,7 +2,7 @@
 // In production, VITE_API_URL must be set to the deployed backend base URL.
 const BASE_URL = import.meta.env.VITE_API_URL || '/api';
 
-/** FR-033: verify by pasting a Doc ID (no file). */
+/** FR-033: verify by pasting a Doc ID or Verification Code (no file). */
 export async function verifyByDocId(docId) {
   const res = await fetch(`${BASE_URL}/verify`, {
     method: 'POST',
@@ -10,6 +10,23 @@ export async function verifyByDocId(docId) {
     body: JSON.stringify({ doc_id: docId }),
   });
   return res.json();
+}
+
+/** Public Third-Party Verification by unique Verification Code (DAS-YYYY-XXXXXXXX). */
+export async function verifyByVerificationCode(verificationCode) {
+  const code = String(verificationCode || '').trim().toUpperCase();
+  const res = await fetch(`${BASE_URL}/public/verify/${encodeURIComponent(code)}`);
+  return res.json();
+}
+
+/** Public Organizational Root CA info (fingerprint, metadata, PEM download URL). */
+export async function getPublicRootCaInfo() {
+  const res = await fetch(`${BASE_URL}/public/ca-certificate`);
+  return res.json();
+}
+
+export function getPublicRootCaDownloadUrl() {
+  return `${BASE_URL}/public/ca-certificate?download=1`;
 }
 
 /** FR-033: verify by uploading the PDF itself (multipart, not JSON). */

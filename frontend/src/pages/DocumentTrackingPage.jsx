@@ -72,8 +72,8 @@ function IconDownload({ size = 14, color = 'currentColor' }) {
 
 const STATUS_FILTER_OPTIONS = [
   { value: '', label: 'All statuses' },
+  { value: 'approved', label: 'Approved' },
   { value: 'delivered', label: 'Delivered' },
-  { value: 'signed', label: 'Approved' },
   { value: 'pending', label: 'Pending Approval' },
   { value: 'draft', label: 'Draft' },
   { value: 'rejected', label: 'Rejected' },
@@ -323,10 +323,14 @@ export default function DocumentTrackingPage() {
     const q = search.trim().toLowerCase();
     return activeDocs.filter((doc) => {
       if (templateFilter && (doc.template_name || 'Untitled Template') !== templateFilter) return false;
-      if (statusFilter && effectiveStatus(doc) !== statusFilter) return false;
+      if (statusFilter === 'approved') {
+        if (!['final', 'signed'].includes(effectiveStatus(doc))) return false;
+      } else if (statusFilter && effectiveStatus(doc) !== statusFilter) {
+        return false;
+      }
       if (!withinDateFilter(doc, dateFilter)) return false;
       if (q) {
-        const haystack = `${doc.doc_uuid} ${doc.record_identifier} ${doc.template_name}`.toLowerCase();
+        const haystack = `${doc.doc_uuid} ${doc.verification_code || ''} ${doc.record_identifier} ${doc.template_name}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
@@ -497,9 +501,9 @@ function DocBadge({ status }) {
   if (status === 'delivered') {
     pillClass = 'doc-pill-delivered';
     label = 'Delivered';
-  } else if (status === 'signed') {
+  } else if (status === 'final' || status === 'signed') {
     pillClass = 'doc-pill-approved';
-    label = 'Approved';
+    label = 'APPROVED';
   } else if (status === 'pending') {
     pillClass = 'doc-pill-pending';
     label = 'Pending Approval';
@@ -544,7 +548,7 @@ function DocumentCard({
 
   const isDeleted = Boolean(doc.deleted_at);
   const wasRejected = doc.status === 'draft' && doc.signature_status === 'rejected';
-  const isSignedOrDelivered = doc.status === 'signed' || doc.status === 'delivered';
+  const isSignedOrDelivered = ['final', 'signed', 'delivered'].includes(doc.status);
 
   const wasSecureDelivered = doc.status === 'delivered' && doc.delivered_to;
   const wasHandDelivered = doc.status === 'delivered' && !doc.delivered_to;
@@ -621,12 +625,14 @@ function DocumentCard({
       {/* Card Body Metadata */}
       <div className="doc-card-body-meta">
         <div className="doc-card-body-meta-row">
-          <span className="doc-card-body-label">Record:</span>
-          <span className="doc-card-body-value">{doc.record_identifier || '—'}</span>
+          <span className="doc-card-body-label">Recipient:</span>
+          <span className="doc-card-body-value">
+            {doc.recipient_name || doc.delivered_to || doc.recipient_email || doc.record_identifier || '—'}
+          </span>
         </div>
 
         <div className="doc-card-body-meta-row">
-          <span className="doc-card-body-label">Generated:</span>
+          <span className="doc-card-body-label">Submission Date:</span>
           <span className="doc-card-body-value">
             {new Date(doc.generated_at).toLocaleString()}
           </span>
@@ -643,12 +649,19 @@ function DocumentCard({
           </div>
         )}
 
-        {doc.status === 'signed' && (
+        {isSignedOrDelivered && doc.approver_name && (
           <div className="doc-card-body-meta-row">
-            <span className="doc-card-body-label">Approved Time:</span>
+            <span className="doc-card-body-label">Approver:</span>
+            <span className="doc-card-body-value">{doc.approver_name}</span>
+          </div>
+        )}
+
+        {(doc.status === 'final' || doc.status === 'signed') && (
+          <div className="doc-card-body-meta-row">
+            <span className="doc-card-body-label">Approval Date:</span>
             <span className="doc-card-body-value">
-              {doc.approved_at
-                ? new Date(doc.approved_at).toLocaleString()
+              {doc.finalized_at || doc.approved_at
+                ? new Date(doc.finalized_at || doc.approved_at).toLocaleString()
                 : new Date(doc.generated_at).toLocaleString()}
             </span>
           </div>

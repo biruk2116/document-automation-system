@@ -5,7 +5,7 @@ const { ROLES } = require('../utils/roles');
 const {
   testExternalConnection, createExternalConnection, listExternalConnections,
   deleteExternalConnection, listExternalTables, listExternalTableFields,
-  listExternalRecords,
+  listExternalRecords, getExternalSchemaOverview, getExternalRelationships,
 } = require('../controllers/externalDbController');
 
 // Credentials are sensitive — creating/testing/deleting a connection is super_admin
@@ -27,5 +27,7 @@ router.delete('/:id', requireAuth, superAdminOnly, deleteExternalConnection);
 router.get('/:id/tables', requireAuth, canManageTemplates, listExternalTables);
 router.get('/:id/tables/:table/fields', requireAuth, canManageTemplates, listExternalTableFields);
 router.get('/:id/tables/:table/records', requireAuth, canGenerate, listExternalRecords);
+router.get('/:id/schema-overview', requireAuth, canManageTemplates, getExternalSchemaOverview);
+router.get('/:id/relationships', requireAuth, canManageTemplates, getExternalRelationships);
 
 module.exports = router;

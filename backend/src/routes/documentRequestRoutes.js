@@ -16,6 +16,7 @@ const {
   getMyRequestStats,
   getMyReceivedDocuments,
   getRequestTimeline,
+  streamMyRequests,
   getAllRequests,
   getRequestById,
   validateRequest,
@@ -50,6 +51,7 @@ router.post('/', requireAuth, createRequest);
 router.post('/:id/resubmit', requireAuth, resubmitRequest);
 router.post('/:id/respond-clarification', requireAuth, respondClarification);
 router.get('/my', requireAuth, getMyRequests);
+router.get('/my/stream', requireAuth, streamMyRequests);
 router.get('/my-stats', requireAuth, getMyRequestStats);
 router.get('/my-received-docs', requireAuth, getMyReceivedDocuments);
 router.get('/templates', requireAuth, getAvailableTemplates);

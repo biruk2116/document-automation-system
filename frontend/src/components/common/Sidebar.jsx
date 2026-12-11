@@ -80,10 +80,10 @@ export default function Sidebar({ open, onClose }) {
           </NavLink>
         )}
 
-        {/* Generator Assigned Requests */}
+        {/* Generator Assigned Documents */}
         {user.role === ROLES.GENERATOR && (
           <NavLink to="/admin/document-requests" className="sidebar-link">
-            <IconDocumentRequests /> <span>Assigned Requests</span>
+            <IconDocumentRequests /> <span>Assigned Documents</span>
           </NavLink>
         )}
 

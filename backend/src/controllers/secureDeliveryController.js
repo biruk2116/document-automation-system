@@ -91,12 +91,16 @@ async function resolveDocFilePath(doc) {
     }
   }
 
-  // 3. Regenerate from metadata.renderPieces if available
+  // 3. Regenerate from metadata.renderPieces if available (never overwrite finalized/locked PDFs)
+  if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
+    console.warn('[secureDelivery] Refusing to regenerate finalized/locked document from renderPieces:', doc.id);
+    return null;
+  }
   try {
     let pieces = meta.renderPieces ? { ...meta.renderPieces } : null;
     if (pieces && pieces.headerHtml && pieces.bodyHtml) {
       let signatureHtml = pieces.signatureHtml || '';
-      if (!signatureHtml && (doc.status === 'signed' || doc.status === 'delivered')) {
+      if (!signatureHtml && ['final', 'signed', 'delivered'].includes(doc.status)) {
         const [sigRows] = await pool.query(
           `SELECT ds.visual_signature_text, ds.signature_timestamp, u.full_name AS approver_name
            FROM digital_signatures ds
@@ -123,7 +127,7 @@ async function resolveDocFilePath(doc) {
         }
         if (approverName) {
           const timeStr = ts ? new Date(ts).toISOString() : new Date().toISOString();
-          signatureHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Digitally Approved by ${approverName} on ${timeStr}</em></p>`;
+          signatureHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Cryptographically Certified &amp; Approved by ${approverName} on ${timeStr}</em></p>`;
         }
       }
 
@@ -325,8 +329,8 @@ async function initiateSecureDelivery(req, res) {
     if (!doc) return res.status(404).json({ success: false, message: 'Document not found.' });
     if (doc.deleted_at) return res.status(410).json({ success: false, message: 'This document has been deleted and can no longer be delivered.' });
     if (doc.revoked_at) return res.status(410).json({ success: false, message: 'This document has been revoked and can no longer be delivered.' });
-    if (doc.status !== 'signed' && doc.status !== 'delivered') {
-      return res.status(409).json({ success: false, message: 'Only signed documents can be delivered.' });
+    if (!['final', 'signed', 'delivered'].includes(doc.status)) {
+      return res.status(409).json({ success: false, message: 'Only finalized or signed documents can be delivered.' });
     }
     if (!fs.existsSync(doc.file_path)) return res.status(410).json({ success: false, message: 'File no longer exists on disk.' });
 
@@ -356,6 +360,26 @@ async function initiateSecureDelivery(req, res) {
 
     // ── email_attachment path ──────────────────────────────────────────────────
     if (method === DELIVERY_METHOD.EMAIL_ATTACHMENT) {
+      const placeholderTokenHash = hashToken(`email_attachment_${doc.id}_${Date.now()}`);
+      const [insertResult] = await pool.query(
+        `INSERT INTO document_deliveries
+          (doc_id, recipient_email, recipient_name, delivery_method,
+           secure_token_hash, token_expiry, otp_code, otp_expiry,
+           email_status, plain_copy_email_status, delivery_status, created_by)
+         VALUES (?, ?, ?, 'email_attachment', ?, NOW(), 'N/A', NOW(), 'queued', 'not_sent', 0, ?)`,
+        [doc.id, recipientEmail, recipientName, placeholderTokenHash, req.user.id]
+      );
+      const deliveryId = insertResult.insertId;
+      try {
+        const { recordDocMilestoneByDocId } = require('./documentRequestController');
+        await recordDocMilestoneByDocId(doc.id, {
+          actionName: 'DELIVERY_IN_PROGRESS',
+          changedBy: req.user.id,
+          userFacingMessage: 'Document delivery in progress (email attachment).',
+          once: false,
+        });
+      } catch { /* ignore */ }
+
       let emailStatus = 'failed';
       try {
         const filePath = await resolveDocFilePath(doc);
@@ -374,21 +398,27 @@ async function initiateSecureDelivery(req, res) {
         console.error('[secureDelivery] email_attachment send failed:', attachErr.message);
       }
 
-      const placeholderTokenHash = hashToken(`email_attachment_${doc.id}_${Date.now()}`);
-      const [insertResult] = await pool.query(
-        `INSERT INTO document_deliveries
-          (doc_id, recipient_email, recipient_name, delivery_method,
-           secure_token_hash, token_expiry, otp_code, otp_expiry,
-           email_status, plain_copy_email_status, sent_at, created_by)
-         VALUES (?, ?, ?, 'email_attachment', ?, NOW(), 'N/A', NOW(), ?, 'not_sent', NOW(), ?)`,
-        [doc.id, recipientEmail, recipientName, placeholderTokenHash, emailStatus, req.user.id]
+      await pool.query(
+        'UPDATE document_deliveries SET email_status = ?, delivery_status = ?, sent_at = NOW() WHERE id = ?',
+        [emailStatus, emailStatus === 'sent' ? 1 : 0, deliveryId]
       );
-      const deliveryId = insertResult.insertId;
 
-      if (doc.status === 'signed') {
+      if (emailStatus === 'sent' && (doc.status === 'signed' || doc.status === 'final')) {
         await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
         await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
       }
+      try {
+        const { recordDocMilestoneByDocId } = require('./documentRequestController');
+        await recordDocMilestoneByDocId(doc.id, {
+          actionName: emailStatus === 'sent' ? 'DOCUMENT_DELIVERED' : 'DELIVERY_FAILED',
+          toStatus: emailStatus === 'sent' ? 'Delivered' : 'Approved',
+          changedBy: req.user.id,
+          userFacingMessage: emailStatus === 'sent'
+            ? `Document delivered via email to ${recipientEmail}.`
+            : `Email delivery failed for ${recipientEmail}.`,
+          once: emailStatus === 'sent',
+        });
+      } catch { /* ignore */ }
       await recordAudit({
         userId: req.user.id, docId: doc.id, action: 'SECURE_DELIVER',
         details: { deliveryId, recipientEmail, method: 'email_attachment', emailSent: emailStatus === 'sent' },
@@ -420,6 +450,15 @@ async function initiateSecureDelivery(req, res) {
       [doc.id, recipientEmail, recipientName, tokenHash, tokenExpiryDate(), otpHash, otpExpiryDate(), req.user.id]
     );
     const deliveryId = insertResult.insertId;
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(doc.id, {
+        actionName: 'DELIVERY_IN_PROGRESS',
+        changedBy: req.user.id,
+        userFacingMessage: 'Secure document delivery in progress.',
+        once: false,
+      });
+    } catch { /* ignore */ }
 
     // The secure URL points to the AUTHENTICATED Document Tracking page, NOT a
     // separate public page.  The recipient opens the same system UI, the same
@@ -437,14 +476,26 @@ async function initiateSecureDelivery(req, res) {
     const linkSendResult = await sendMail({ to: recipientEmail, subject, html });
 
     await pool.query(
-      'UPDATE document_deliveries SET email_status = ?, sent_at = NOW() WHERE id = ?',
-      [linkSendResult.success ? 'sent' : 'failed', deliveryId]
+      'UPDATE document_deliveries SET email_status = ?, delivery_status = ?, sent_at = NOW() WHERE id = ?',
+      [linkSendResult.success ? 'sent' : 'failed', linkSendResult.success ? 1 : 0, deliveryId]
     );
 
-    if (doc.status === 'signed') {
+    if (linkSendResult.success && (doc.status === 'signed' || doc.status === 'final')) {
       await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
       await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
     }
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(doc.id, {
+        actionName: linkSendResult.success ? 'DOCUMENT_DELIVERED' : 'DELIVERY_FAILED',
+        toStatus: linkSendResult.success ? 'Delivered' : 'Approved',
+        changedBy: req.user.id,
+        userFacingMessage: linkSendResult.success
+          ? `Secure delivery link sent to ${recipientEmail}.`
+          : `Secure delivery email failed for ${recipientEmail}.`,
+        once: linkSendResult.success,
+      });
+    } catch { /* ignore */ }
     await recordAudit({
       userId: req.user.id, docId: doc.id, action: 'SECURE_DELIVER',
       details: { deliveryId, recipientEmail, method: 'secure_link_otp', linkEmailSent: linkSendResult.success },
@@ -1005,6 +1056,10 @@ async function confirmOwnership(req, res) {
         return res.status(409).json({ success: false, message: 'Ownership was already resolved.' });
       }
       await recordAudit({ docId: doc.id, action: 'OWNERSHIP_CONFIRM', details: { deliveryId: delivery.id, result: 'confirmed' }, req });
+      try {
+        const { emitRequestProgressUpdateByDocId } = require('./documentRequestController');
+        emitRequestProgressUpdateByDocId(doc.id).catch(() => {});
+      } catch { /* ignore */ }
       return res.status(200).json({ success: true, message: 'Ownership confirmed. You may now download the document.', data: { ownershipStatus: 'CONFIRMED' } });
     }
 
@@ -1139,6 +1194,10 @@ async function downloadDeliveredDocument(req, res) {
       return res.status(410).json({ success: false, message: 'This document has already been downloaded. The link is no longer valid.' });
     }
     await recordAudit({ docId: doc.id, action: 'DOWNLOAD', details: { deliveryId: delivery.id, via: 'secure_delivery_otp' }, req });
+    try {
+      const { emitRequestProgressUpdateByDocId } = require('./documentRequestController');
+      emitRequestProgressUpdateByDocId(doc.id).catch(() => {});
+    } catch { /* ignore */ }
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${meta.fileName || 'document.pdf'}"`);
@@ -1239,8 +1298,8 @@ async function initiateResubmitDelivery(req, res) {
     if (doc.revoked_at) {
       return res.status(410).json({ success: false, message: 'This document has been revoked.' });
     }
-    if (doc.status !== 'signed' && doc.status !== 'delivered') {
-      return res.status(409).json({ success: false, message: 'The document must be signed before resubmitting.' });
+    if (!['final', 'signed', 'delivered'].includes(doc.status)) {
+      return res.status(409).json({ success: false, message: 'The document must be finalized/signed before resubmitting.' });
     }
     if (!doc.recipient_email) {
       return res.status(409).json({ success: false, message: 'No recipient email is on record for this document. Use Send to initiate a new delivery.' });
@@ -1284,6 +1343,15 @@ async function initiateResubmitDelivery(req, res) {
        rejectedDelivery.id, req.user.id]
     );
     const deliveryId = insertResult.insertId;
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(doc.id, {
+        actionName: 'DELIVERY_IN_PROGRESS',
+        changedBy: req.user.id,
+        userFacingMessage: 'Secure document re-delivery in progress.',
+        once: false,
+      });
+    } catch { /* ignore */ }
 
     const secureUrl = buildSecureDeliveryUrl(rawToken);
     const { subject, html } = templates.secureDeliveryReady({
@@ -1295,15 +1363,27 @@ async function initiateResubmitDelivery(req, res) {
     const linkSendResult = await sendMail({ to: recipientEmail, subject, html });
 
     await pool.query(
-      'UPDATE document_deliveries SET email_status = ?, sent_at = NOW() WHERE id = ?',
-      [linkSendResult.success ? 'sent' : 'failed', deliveryId]
+      'UPDATE document_deliveries SET email_status = ?, delivery_status = ?, sent_at = NOW() WHERE id = ?',
+      [linkSendResult.success ? 'sent' : 'failed', linkSendResult.success ? 1 : 0, deliveryId]
     );
 
-    // Ensure document status is 'delivered'.
-    if (doc.status === 'signed') {
+    // Ensure document status is 'delivered' ONLY when delivery email succeeded.
+    if (linkSendResult.success && (doc.status === 'signed' || doc.status === 'final')) {
       await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
       await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
     }
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(doc.id, {
+        actionName: linkSendResult.success ? 'DOCUMENT_DELIVERED' : 'DELIVERY_FAILED',
+        toStatus: linkSendResult.success ? 'Delivered' : 'Approved',
+        changedBy: req.user.id,
+        userFacingMessage: linkSendResult.success
+          ? `Secure delivery link sent to ${recipientEmail}.`
+          : `Secure delivery email failed for ${recipientEmail}.`,
+        once: linkSendResult.success,
+      });
+    } catch { /* ignore */ }
 
     await recordAudit({
       userId: req.user.id, docId: doc.id, action: 'SECURE_DELIVER',
@@ -1665,6 +1745,10 @@ async function confirmOwnershipOwn(req, res) {
       docId: doc.id, action: 'OWNERSHIP_CONFIRM',
       details: { deliveryId: delivery.id, result: 'confirmed', via: 'own_button' },
     });
+    try {
+      const { emitRequestProgressUpdateByDocId } = require('./documentRequestController');
+      emitRequestProgressUpdateByDocId(doc.id).catch(() => {});
+    } catch { /* ignore */ }
 
     // ── DISABLED: No email sent for OWN button ──────────────────────────────
     // The "confirmed by recipient" email has been permanently disabled to prevent
@@ -2231,6 +2315,20 @@ async function workflowSign(req, res) {
       ? JSON.parse(doc.metadata) 
       : (doc.metadata || {});
 
+    // Protect cryptographically sealed / finalized PDFs from non-incremental rewrites that would invalidate CMS/PKCS#7 & SHA-256
+    if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
+      meta.userSigned = {
+        name: nameToEmbed,
+        photo: photoToEmbed,
+        signedAt,
+        preservedSealedPdf: true,
+      };
+      await pool.query(
+        'UPDATE generated_docs SET metadata = ? WHERE id = ?',
+        [JSON.stringify(meta), doc.id]
+      ).catch(() => {});
+      console.log('[workflowSign] Preserved cryptographically finalized PDF on disk while recording recipient workflow signature for doc', doc.id);
+    } else {
     if (!fs.existsSync(STORAGE_ROOT)) {
       fs.mkdirSync(STORAGE_ROOT, { recursive: true });
     }
@@ -2347,7 +2445,7 @@ async function workflowSign(req, res) {
             }
             if (approverName) {
               const timeStr = ts ? new Date(ts).toISOString() : new Date().toISOString();
-              approverSigHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Digitally Approved by ${approverName} on ${timeStr}</em></p>`;
+              approverSigHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Cryptographically Certified &amp; Approved by ${approverName} on ${timeStr}</em></p>`;
             }
           } catch (sigErr) {
             console.warn('[workflowSign] signature lookup warning:', sigErr.message);
@@ -2401,6 +2499,7 @@ async function workflowSign(req, res) {
     } catch (embedErr) {
       console.error('[secureDelivery] workflowSign PDF embedding error (non-fatal):', embedErr);
       console.error('[secureDelivery] Full error stack:', embedErr.stack);
+    }
     }
 
     console.log('[workflowSign] Signature complete. Document ready for download.');

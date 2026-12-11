@@ -52,6 +52,9 @@ export const externalDbService = {
   // /api/external-db/:id/tables/:table/records (listExternalRecords), which returns
   // the exact same { columns, idColumn, data } shape as the internal endpoint.
   getRecords: (connectionId, table) => api.get(`/external-db/${connectionId}/tables/${table}/records`),
+  getSchemaOverview: (connectionId) => api.get(`/external-db/${connectionId}/schema-overview`),
+  getRelationships: (connectionId, primaryTable) =>
+    api.get(`/external-db/${connectionId}/relationships?primaryTable=${encodeURIComponent(primaryTable || '')}`),
 };
 
 export const documentService = {

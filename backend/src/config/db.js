@@ -288,7 +288,8 @@ async function ensureSchema() {
       'OWNERSHIP_REJECTED_NOTIFY', 'DELIVERY_OWNED_NOTIFY', 'REVOKE_DOCUMENT',
       'WORKFLOW_COMPLETE_NOTIFY', 'ACKNOWLEDGE_NOTIFY', 'WORKFLOW_RESPONSE', 'RECIPIENT_SIGN', 'RESUBMIT',
       'REQUEST_DOCUMENT', 'UPDATE_REQUEST', 'VALIDATE_REQUEST', 'ASSIGN_REQUEST', 'REJECT_REQUEST',
-      'RESUBMIT_REQUEST', 'REQUEST_CLARIFICATION', 'RESPOND_CLARIFICATION'
+      'RESUBMIT_REQUEST', 'REQUEST_CLARIFICATION', 'RESPOND_CLARIFICATION',
+      'CRYPTO_SIGN', 'FINALIZE_DOCUMENT', 'PUBLIC_VERIFY', 'CERTIFICATE_ISSUED'
     ];
 
     // Ensure action_type enum exists
@@ -432,6 +433,7 @@ async function ensureSchema() {
         watermark_text VARCHAR(50),
         data_source_table VARCHAR(100),
         data_source_connection_id INT,
+        data_source_config TEXT,
         logo_path VARCHAR(255),
         workflow_config TEXT,
         status VARCHAR(20) NOT NULL DEFAULT 'active',
@@ -453,6 +455,7 @@ async function ensureSchema() {
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS watermark_text VARCHAR(50);
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS data_source_table VARCHAR(100);
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS data_source_connection_id INT;
+      ALTER TABLE templates ADD COLUMN IF NOT EXISTS data_source_config TEXT;
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS logo_path VARCHAR(255);
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS workflow_config TEXT;
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;
@@ -539,6 +542,9 @@ async function ensureSchema() {
       ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS notify_view_token_used_at TIMESTAMP;
       ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS rejection_notify_token_hash VARCHAR(64);
       ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS rejection_notify_token_used_at TIMESTAMP;
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS approval_view_token_hash VARCHAR(64);
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS approval_view_token_expiry TIMESTAMP;
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS approval_email_sent_at TIMESTAMP;
       ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
@@ -555,6 +561,7 @@ async function ensureSchema() {
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_docs_status ON generated_docs(status)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_docs_deleted_at ON generated_docs(deleted_at)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_docs_rejection_notify_token ON generated_docs(rejection_notify_token_hash)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_docs_approval_view_token ON generated_docs(approval_view_token_hash)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_docs_recipient_email ON generated_docs(recipient_email)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_docs_generated_at ON generated_docs(generated_at)`);
     console.log('[db] ✓ generated_docs table ready');
@@ -601,14 +608,193 @@ async function ensureSchema() {
         signer_id INT NOT NULL,
         signature_timestamp TIMESTAMP NOT NULL,
         crypto_hmac VARCHAR(64) NOT NULL,
-        visual_signature_text VARCHAR(255) NOT NULL,
+        visual_signature_text VARCHAR(255),
+        signature_algorithm VARCHAR(64) DEFAULT 'RSA-SHA256',
+        digest_algorithm VARCHAR(32) DEFAULT 'SHA-256',
+        certificate_serial VARCHAR(128),
+        certificate_issuer VARCHAR(255),
+        certificate_subject VARCHAR(255),
+        cert_valid_from TIMESTAMP,
+        cert_valid_to TIMESTAMP,
+        verification_status VARCHAR(64) DEFAULT 'VALID',
+        document_version_id INT,
+        signature_hash VARCHAR(128),
+        pkcs7_detached_length INT,
+        byte_range VARCHAR(100),
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (doc_id) REFERENCES generated_docs(id) ON DELETE CASCADE,
         FOREIGN KEY (signer_id) REFERENCES users(id) ON DELETE CASCADE
       )
     `);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_sig_doc ON digital_signatures(doc_id)`);
-    console.log('[db] ✓ digital_signatures table ready');
+
+    // Ensure digital_signatures columns exist if table was already created
+    await pool.query(`
+      DO $$ BEGIN
+        ALTER TABLE digital_signatures ALTER COLUMN visual_signature_text DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS signature_algorithm VARCHAR(64) DEFAULT 'RSA-SHA256';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS digest_algorithm VARCHAR(32) DEFAULT 'SHA-256';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS certificate_serial VARCHAR(128);
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS certificate_issuer VARCHAR(255);
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS certificate_subject VARCHAR(255);
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS cert_valid_from TIMESTAMP;
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS cert_valid_to TIMESTAMP;
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS verification_status VARCHAR(64) DEFAULT 'VALID';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS document_version_id INT;
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS signature_hash VARCHAR(128);
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS pkcs7_detached_length INT;
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS byte_range VARCHAR(100);
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS signature_format VARCHAR(64) DEFAULT 'adbe.pkcs7.detached';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS signature_integrity_status VARCHAR(24) DEFAULT 'VALID';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS certificate_trust_status VARCHAR(24) DEFAULT 'TRUSTED';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS authenticity_status VARCHAR(24) DEFAULT 'AUTHENTIC';
+      ALTER TABLE digital_signatures ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMP;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS document_verifications (
+        id BIGSERIAL PRIMARY KEY,
+        doc_id INT NOT NULL REFERENCES generated_docs(id) ON DELETE CASCADE,
+        verification_code VARCHAR(40),
+        verified_by_user_id INT REFERENCES users(id) ON DELETE SET NULL,
+        verification_source VARCHAR(32) NOT NULL DEFAULT 'INTERNAL',
+        signature_integrity VARCHAR(24) NOT NULL,
+        certificate_trust VARCHAR(24) NOT NULL,
+        document_workflow VARCHAR(24) NOT NULL,
+        document_authenticity VARCHAR(24) NOT NULL,
+        details_json TEXT,
+        ip_address VARCHAR(45),
+        verified_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_doc_verifications_doc_id ON document_verifications(doc_id);
+      CREATE INDEX IF NOT EXISTS idx_doc_verifications_verified_at ON document_verifications(verified_at);
+    `);
+
+    // 7b. Create document_versions table (preserves draft while recording signed PDFs)
+    console.log('[db] Creating document_versions table...');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS document_versions (
+        id SERIAL PRIMARY KEY,
+        doc_id INT NOT NULL,
+        version_number INT NOT NULL DEFAULT 1,
+        version_type VARCHAR(50) NOT NULL,
+        file_path VARCHAR(255) NOT NULL,
+        file_hash VARCHAR(128) NOT NULL,
+        created_by INT,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (doc_id) REFERENCES generated_docs(id) ON DELETE CASCADE,
+        FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_doc_versions_doc_id ON document_versions(doc_id)`);
+
+    // 7c. Create das_certificate_authorities table (Organizational Root CA)
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS das_certificate_authorities (
+        id SERIAL PRIMARY KEY,
+        ca_name VARCHAR(120) NOT NULL UNIQUE,
+        certificate_pem TEXT NOT NULL,
+        encrypted_p12 TEXT NOT NULL,
+        p12_salt VARCHAR(64) NOT NULL,
+        p12_iv VARCHAR(64) NOT NULL,
+        p12_auth_tag VARCHAR(64) NOT NULL,
+        serial_number VARCHAR(128) NOT NULL,
+        subject_dn VARCHAR(255) NOT NULL,
+        fingerprint_sha256 VARCHAR(128) NOT NULL,
+        valid_from TIMESTAMP NOT NULL,
+        valid_to TIMESTAMP NOT NULL,
+        is_active SMALLINT NOT NULL DEFAULT 1,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    // 7d. Create approver_certificates table (manages individual approver X.509 certs & encrypted keys)
+    console.log('[db] Creating approver_certificates table...');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS approver_certificates (
+        id SERIAL PRIMARY KEY,
+        approver_id INT NOT NULL UNIQUE,
+        ca_id INT,
+        certificate_pem TEXT NOT NULL,
+        encrypted_p12 TEXT NOT NULL,
+        p12_salt VARCHAR(64) NOT NULL,
+        p12_iv VARCHAR(64) NOT NULL,
+        p12_auth_tag VARCHAR(64) NOT NULL,
+        serial_number VARCHAR(128) NOT NULL,
+        subject_dn VARCHAR(255) NOT NULL,
+        issuer_dn VARCHAR(255) NOT NULL,
+        issuer_fingerprint_sha256 VARCHAR(128),
+        valid_from TIMESTAMP NOT NULL,
+        valid_to TIMESTAMP NOT NULL,
+        fingerprint_sha256 VARCHAR(128) NOT NULL,
+        is_revoked SMALLINT NOT NULL DEFAULT 0,
+        revoked_at TIMESTAMP,
+        revocation_reason TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (approver_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (ca_id) REFERENCES das_certificate_authorities(id) ON DELETE SET NULL
+      )
+    `);
+    await pool.query(`
+      ALTER TABLE approver_certificates ADD COLUMN IF NOT EXISTS ca_id INT;
+      ALTER TABLE approver_certificates ADD COLUMN IF NOT EXISTS issuer_fingerprint_sha256 VARCHAR(128);
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_approver_certs_user ON approver_certificates(approver_id)`);
+
+    // 7e. Extend document_status enum and add finalization / verification code columns safely
+    try {
+      await pool.query(`
+        DO $$ BEGIN
+          IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'document_status') THEN
+            IF NOT EXISTS (SELECT 1 FROM pg_enum WHERE enumlabel = 'final' AND enumtypid = 'document_status'::regtype) THEN
+              ALTER TYPE document_status ADD VALUE 'final';
+            END IF;
+          END IF;
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END $$;
+      `);
+    } catch { /* ignore if non-enum column */ }
+
+    await pool.query(`
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS verification_code VARCHAR(40);
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS finalized_at TIMESTAMP;
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS finalized_by INT;
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS finalized_version_id INT;
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS finalization_hmac VARCHAR(64);
+      ALTER TABLE generated_docs ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE document_versions ADD COLUMN IF NOT EXISTS verification_code VARCHAR(40);
+      ALTER TABLE document_versions ADD COLUMN IF NOT EXISTS is_final BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE document_versions ADD COLUMN IF NOT EXISTS hmac_signature VARCHAR(64);
+    `);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_generated_docs_verification_code ON generated_docs(verification_code) WHERE verification_code IS NOT NULL`);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_document_versions_verification_code ON document_versions(verification_code) WHERE verification_code IS NOT NULL`);
+    await pool.query(`
+      CREATE OR REPLACE FUNCTION prevent_final_status_downgrade()
+      RETURNS TRIGGER AS $$
+      BEGIN
+        IF (OLD.status::text = 'final' OR OLD.is_locked = TRUE) THEN
+          IF NEW.status::text IN ('draft', 'pending', 'rejected') THEN
+            RAISE EXCEPTION 'Security policy violation: FINAL or locked document cannot revert to %', NEW.status;
+          END IF;
+          IF OLD.verification_code IS NOT NULL AND NEW.verification_code IS DISTINCT FROM OLD.verification_code THEN
+            RAISE EXCEPTION 'Security policy violation: verification_code is immutable once finalized';
+          END IF;
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS trg_prevent_final_status_downgrade ON generated_docs;
+      CREATE TRIGGER trg_prevent_final_status_downgrade
+        BEFORE UPDATE ON generated_docs
+        FOR EACH ROW
+        EXECUTE FUNCTION prevent_final_status_downgrade();
+    `);
+    console.log('[db] ✓ digital_signatures, document_versions, CA & approver_certificates tables ready');
 
     // 8. Create delivery_logs table
     console.log('[db] Creating delivery_logs table...');

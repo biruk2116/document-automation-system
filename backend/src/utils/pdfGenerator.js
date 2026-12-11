@@ -201,7 +201,8 @@ async function htmlToPdfBuffer(html) {
       footerTemplate: '<div style="width: 100%; font-size: 9.5pt; font-family: \'Noto Sans\', Arial, sans-serif; color: #64748b; text-align: center; padding-bottom: 6mm; box-sizing: border-box;"><span class="pageNumber"></span></div>',
     });
 
-    return pdfBuffer;
+    // Guarantee output is a genuine Node.js Buffer (Puppeteer v22+ returns Uint8Array)
+    return Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
   } catch (error) {
     console.error(
       '[pdfGenerator] PDF generation error:',

@@ -173,7 +173,7 @@ async function buildMonthlyReportRows(month) {
   const [rows] = await pool.query(
     `SELECT t.category AS department,
             COUNT(gd.id) AS documents_generated,
-            SUM(CASE WHEN gd.status = 'signed' OR gd.status = 'delivered' THEN 1 ELSE 0 END) AS documents_signed
+            SUM(CASE WHEN gd.status IN ('final', 'signed', 'delivered') THEN 1 ELSE 0 END) AS documents_signed
      FROM generated_docs gd
      JOIN templates t ON t.id = gd.template_id
      WHERE TO_CHAR(gd.generated_at, 'YYYY-MM') = $1 AND gd.deleted_at IS NULL
@@ -329,8 +329,10 @@ async function searchDocuments(req, res) {
   try {
     const [rows] = await pool.query(
       `SELECT gd.id, gd.doc_uuid, gd.record_identifier, gd.status, gd.generated_at,
+              gd.verification_code, gd.finalized_at, gd.is_locked,
+              gd.recipient_name, gd.recipient_email,
               gd.archive_status, gd.deleted_at, gd.template_id, gd.generated_by, t.data_source_table,
-              t.name AS template_name, COALESCE(u.full_name, 'Unknown Generator') AS generated_by_name,
+              t.name AS template_name, t.category AS template_category, COALESCE(u.full_name, 'Unknown Generator') AS generated_by_name,
               latest_sr.approver_id, approver_u.full_name AS approver_name,
               latest_sr.status AS signature_status, latest_sr.rejection_reason,
               latest_sr.created_at AS sent_for_approval_at, latest_sr.approved_at,

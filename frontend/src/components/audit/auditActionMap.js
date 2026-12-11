@@ -31,6 +31,14 @@ export function describeAuditEvent(log) {
       return { stage: 'Delivered', tone: 'blue' };
     case 'VERIFY':
       return { stage: 'Verified', tone: details.result === 'authentic' ? 'green' : 'red' };
+    case 'CRYPTO_SIGN':
+      return { stage: 'Cryptographically Signed', tone: 'green' };
+    case 'FINALIZE_DOCUMENT':
+      return { stage: 'Finalized (FINAL)', tone: 'green' };
+    case 'PUBLIC_VERIFY':
+      return { stage: 'Public Verification', tone: details.verified ? 'green' : 'amber' };
+    case 'CERTIFICATE_ISSUED':
+      return { stage: 'Certificate Issued', tone: 'blue' };
     case 'VIEW':
       return { stage: 'Viewed', tone: 'slate' };
     case 'DELETE_DOCUMENT':
@@ -41,7 +49,8 @@ export function describeAuditEvent(log) {
 }
 
 export const AUDIT_ACTIONS = [
-  '', 'PREVIEW', 'GENERATE', 'SIGN', 'REJECT', 'DELIVER', 'VERIFY', 'DOWNLOAD', 'VIEW',
+  '', 'PREVIEW', 'GENERATE', 'SIGN', 'CRYPTO_SIGN', 'FINALIZE_DOCUMENT', 'REJECT', 'DELIVER',
+  'VERIFY', 'PUBLIC_VERIFY', 'DOWNLOAD', 'VIEW', 'CERTIFICATE_ISSUED',
   'LOGIN', 'LOGOUT', 'CREATE_TEMPLATE', 'UPDATE_TEMPLATE', 'DELETE_TEMPLATE', 'ARCHIVE_TEMPLATE',
   'DELETE_DOCUMENT',
 ];

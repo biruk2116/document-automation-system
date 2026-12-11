@@ -2,16 +2,19 @@ import { useState } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { ROLES } from '../utils/roles';
+import { isRouteAuthorizedForRole } from '../utils/notificationNavigation';
 import brandLogo from '../assets/brand-logo.png';
 
 const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+const USERNAME_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
 
 function defaultRouteForRole(role) {
   switch (role) {
     case ROLES.SUPER_ADMIN:
     case ROLES.SYSTEM_ADMIN: return '/templates';
     case ROLES.APPROVER:     return '/approvals';
-    case ROLES.RECIPIENT:    return '/my-requests';
+    case ROLES.RECIPIENT:
+    case 'user':             return '/my-requests';
     default:                 return '/documents';
   }
 }
@@ -29,21 +32,36 @@ export default function Login() {
 
   async function handleSubmit(e) {
     e.preventDefault();
-    const cleanEmail = email.trim();
-    if (!cleanEmail) { setError('Please enter your work email.'); return; }
-    if (!EMAIL_REGEX.test(cleanEmail)) {
-      setError('Please enter a valid email address (e.g. name@company.com).');
+    const cleanIdentifier = email.trim();
+    if (!cleanIdentifier) { setError('Please enter your email or email username.'); return; }
+    if (cleanIdentifier.includes('@')) {
+      if (!EMAIL_REGEX.test(cleanIdentifier)) {
+        setError('Please enter a valid email address (e.g. name@company.com) or email username.');
+        return;
+      }
+    } else if (!USERNAME_REGEX.test(cleanIdentifier)) {
+      setError('Please enter a valid email username without spaces.');
       return;
     }
     if (!password) { setError('Please enter your password.'); return; }
     setError(null);
     setSubmitting(true);
     try {
-      const u = await login(cleanEmail, password);
-      const to = location.state?.from?.pathname || defaultRouteForRole(u.role);
-      navigate(to, { replace: true, state: location.state?.from?.state });
+      const u = await login(cleanIdentifier, password);
+      const from = location.state?.from;
+      const fromPath = from?.pathname;
+      const canReturnToFrom =
+        Boolean(fromPath) &&
+        fromPath !== '/' &&
+        fromPath !== '/login' &&
+        fromPath !== '/unauthorized' &&
+        isRouteAuthorizedForRole(fromPath, u.role);
+      const to = canReturnToFrom
+        ? `${fromPath}${from?.search || ''}`
+        : defaultRouteForRole(u.role);
+      navigate(to, { replace: true, state: canReturnToFrom ? from?.state : undefined });
     } catch (err) {
-      setError(err.message || 'Invalid email or password. Please try again.');
+      setError(err.message || 'Invalid email/username or password. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -107,10 +125,10 @@ export default function Login() {
               </span>
               <input
                 id="login-username"
-                type="email"
+                type="text"
                 value={email}
                 onChange={(e) => { setEmail(e.target.value); setError(null); }}
-                placeholder="enter your email"
+                placeholder="enter your email or username"
                 autoComplete="username"
                 autoFocus
                 required

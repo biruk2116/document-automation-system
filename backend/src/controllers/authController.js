@@ -10,6 +10,7 @@ const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 const RESET_TOKEN_EXPIRY_MINUTES = 60;
 
 const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+const USERNAME_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
 
 function isValidEmail(email) {
   if (typeof email !== 'string') return false;
@@ -18,25 +19,51 @@ function isValidEmail(email) {
   return EMAIL_REGEX.test(trimmed);
 }
 
-async function login(req, res) {
-  const { email, password } = req.body;
+function isValidUsername(username) {
+  if (typeof username !== 'string') return false;
+  const trimmed = username.trim();
+  if (trimmed.length === 0 || trimmed.length > 100) return false;
+  return USERNAME_REGEX.test(trimmed);
+}
 
-  if (!email || !password) {
-    return res.status(400).json({ success: false, message: 'Email and password are required.' });
+async function login(req, res) {
+  const rawInput = req.body.username ?? req.body.email;
+  const { password } = req.body;
+  const identifier = typeof rawInput === 'string' ? rawInput.trim().toLowerCase() : '';
+
+  if (!identifier || !password) {
+    return res.status(400).json({ success: false, message: 'Email or email username and password are required.' });
   }
 
-  if (!isValidEmail(email)) {
-    return res.status(400).json({ success: false, message: 'Invalid email format. Please provide a valid email address.' });
+  const isEmailInput = identifier.includes('@');
+  if (isEmailInput) {
+    if (!isValidEmail(identifier)) {
+      return res.status(400).json({ success: false, message: 'Invalid email format. Please provide a valid email address.' });
+    }
+  } else if (!isValidUsername(identifier)) {
+    return res.status(400).json({ success: false, message: 'Invalid email username format.' });
   }
 
   try {
-    const [rows] = await pool.query(
-      'SELECT id, email, password_hash, full_name, role, phone, employee_id, avatar_url, is_active FROM users WHERE email = ? LIMIT 1',
-      [email]
-    );
+    const [rows] = isEmailInput
+      ? await pool.query(
+          'SELECT id, email, password_hash, full_name, role, phone, employee_id, avatar_url, is_active FROM users WHERE LOWER(email) = ? LIMIT 1',
+          [identifier]
+        )
+      : await pool.query(
+          "SELECT id, email, password_hash, full_name, role, phone, employee_id, avatar_url, is_active FROM users WHERE LOWER(SPLIT_PART(email, '@', 1)) = ? LIMIT 2",
+          [identifier]
+        );
+
+    if (!isEmailInput && rows.length > 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Multiple accounts share this email username. Please sign in with your full email address.',
+      });
+    }
 
     if (rows.length === 0) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password.' });
+      return res.status(401).json({ success: false, message: 'Invalid email/username or password.' });
     }
 
     const user = rows[0];
@@ -47,7 +74,7 @@ async function login(req, res) {
 
     const passwordMatches = await bcrypt.compare(password, user.password_hash);
     if (!passwordMatches) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password.' });
+      return res.status(401).json({ success: false, message: 'Invalid email/username or password.' });
     }
 
     const token = signToken({

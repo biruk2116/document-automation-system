@@ -10,6 +10,8 @@ const {
   approveSignature,
   rejectSignature,
   getRejectRecipients,
+  getDocumentSignatureDetails,
+  verifyDocumentSignatureNow,
 } = require('../controllers/signatureController');
 
 // RBAC matrix: "Initiate an E-Signature Request" — any of the 4 roles that can
@@ -23,6 +25,8 @@ const canApprove = requireRole(ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN, ROLES.APPR
 
 router.post('/', requireAuth, canInitiate, initiateSignatureRequest);
 router.get('/pending', requireAuth, canApprove, listPendingForApprover);
+router.get('/document/:docId/details', requireAuth, canInitiate, getDocumentSignatureDetails);
+router.post('/document/:docId/verify', requireAuth, canInitiate, verifyDocumentSignatureNow);
 router.get('/:id/view', requireAuth, canApprove, viewPendingDocument);
 router.post('/:id/resend-otp', requireAuth, canApprove, resendOtp);
 router.post('/:id/approve', requireAuth, canApprove, approveSignature);

@@ -1,15 +1,14 @@
 import { useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { ROLES } from '../utils/roles';
 import { templateService, documentService } from '../services/templateService';
-import { signatureService, deliveryService } from '../services/workflowService';
+import { signatureService } from '../services/workflowService';
 import { documentRequestService } from '../services/documentRequestService';
 import { useToast } from '../hooks/useToast';
 import TemplateViewer from '../components/templates/TemplateViewer';
 import ApproverSelectModal from '../components/common/ApproverSelectModal';
 import BulkGenerationPanel from './BulkGenerationPanel';
-import { IconGenerate, IconClose } from '../components/common/ActionIcons';
 
 const MODES = [
   {
@@ -224,6 +223,7 @@ export default function MyDocumentsPage() {
   const { showToast } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [resubmitDoc, setResubmitDoc] = useState(location.state?.resubmitDoc || null);
 
   const [templates, setTemplates] = useState([]);
@@ -231,8 +231,10 @@ export default function MyDocumentsPage() {
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [mode, setMode] = useState('single');
 
-  // Active Request context (when initiated from Super Admin Review or navigation)
+  // Silent request context when navigated directly from Assigned Documents (?requestId=...)
+  const routeRequestIdRaw = searchParams.get('requestId');
   const [activeRequest, setActiveRequest] = useState(location.state?.activeRequest || null);
+  const [requestLoadError, setRequestLoadError] = useState(null);
 
   // Single-record mode state.
   const [recordId, setRecordId] = useState('');
@@ -252,29 +254,77 @@ export default function MyDocumentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSelectRequestToGenerate = (r) => {
+  const applyRequestSelection = (r, availableTemplates = templates) => {
+    if (!r) return;
     setActiveRequest(r);
-    // Step 1: Select matching document type if exists
+    setRequestLoadError(null);
+    setMode('single');
+
     if (r.template_id) {
       setSelectedTemplateId(String(r.template_id));
-    } else if (r.document_type && templates.length > 0) {
-      const match = templates.find((t) =>
-        t.name.toLowerCase().includes(r.document_type.toLowerCase()) ||
-        r.document_type.toLowerCase().includes(t.name.toLowerCase())
+    } else if (availableTemplates.length > 0 && (r.document_type || r.template_name)) {
+      const targetName = String(r.template_name || r.document_type || '').toLowerCase();
+      const match = availableTemplates.find((t) =>
+        t.name.toLowerCase().includes(targetName) ||
+        targetName.includes(t.name.toLowerCase())
       );
       if (match) setSelectedTemplateId(String(match.id));
     }
-    // Pre-fill record ID from employee_id or verified_profile
     const empId = r.employee_id || r.verified_profile?.employee_id || '';
     if (empId) setRecordId(empId);
     setPreviewData(null);
   };
 
+  // Authoritatively load the assigned document request by its real DB ID from backend
   useEffect(() => {
-    if (location.state?.activeRequest && templates.length > 0) {
-      handleSelectRequestToGenerate(location.state.activeRequest);
+    const rawId = routeRequestIdRaw || location.state?.activeRequest?.id;
+    if (!rawId) return;
+
+    const parsedId = parseInt(rawId, 10);
+    if (!Number.isInteger(parsedId) || parsedId <= 0 || String(parsedId) !== String(rawId).trim()) {
+      setActiveRequest(null);
+      setRequestLoadError('Invalid document request ID.');
+      return;
     }
-  }, [location.state, templates]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    let cancelled = false;
+    setRequestLoadError(null);
+    documentRequestService
+      .getById(parsedId)
+      .then((res) => {
+        if (cancelled) return;
+        const reqRecord = res?.data?.request;
+        if (!reqRecord) {
+          setActiveRequest(null);
+          setRequestLoadError('Document request not found.');
+          return;
+        }
+        if (user?.role === ROLES.GENERATOR && Number(reqRecord.assigned_to) !== Number(user?.id)) {
+          setActiveRequest(null);
+          setRequestLoadError('You are not assigned to generate a document for this request.');
+          return;
+        }
+        applyRequestSelection(reqRecord, templates);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setActiveRequest(null);
+        setRequestLoadError(err?.message || 'Unable to load this document request.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeRequestIdRaw, location.state?.activeRequest?.id, user?.id]);
+
+  // Re-sync template selection once templates finish loading
+  useEffect(() => {
+    if (activeRequest && templates.length > 0) {
+      applyRequestSelection(activeRequest, templates);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [templates]);
 
   const handleTemplateChange = (id) => {
     setSelectedTemplateId(id);
@@ -308,8 +358,22 @@ export default function MyDocumentsPage() {
     }
   };
 
+  const isGeneratorUser = user?.role === ROLES.GENERATOR;
+  const isAdminUser = [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN].includes(user?.role);
+
+  const isEligibleForRequestGeneration = activeRequest
+    ? isGeneratorUser
+      ? Number(activeRequest.assigned_to) === Number(user?.id) &&
+        ['Assigned', 'In Progress'].includes(activeRequest.status) &&
+        !activeRequest.generated_doc_id
+      : isAdminUser
+      ? !['Delivered', 'Rejected', 'Archived'].includes(activeRequest.status) &&
+        !activeRequest.generated_doc_id
+      : false
+    : !routeRequestIdRaw && !requestLoadError;
+
   const handleGenerate = async () => {
-    if (!selectedTemplateId || !recordId) return;
+    if (!selectedTemplateId || !recordId || !isEligibleForRequestGeneration) return;
     setGenerating(true);
     try {
       const payload = { template_id: selectedTemplateId, record_id: recordId };
@@ -318,6 +382,9 @@ export default function MyDocumentsPage() {
       }
       const res = await documentService.generate(payload);
       showToast(res.message || 'Document generated.', 'success');
+      if (activeRequest) {
+        setActiveRequest((prev) => (prev ? { ...prev, generated_doc_id: res.data.id, status: 'In Progress' } : prev));
+      }
       // Mandatory next step: pick who approves it. Opens immediately — the document
       // is unusable (can't be approved, rejected, or e-signed) until this happens.
       setApproverModalDoc({ id: res.data.id, doc_uuid: res.data.docUuid });
@@ -330,9 +397,13 @@ export default function MyDocumentsPage() {
 
   const handleAssignApprover = async (approverId) => {
     try {
-      const res = await signatureService.initiate(approverModalDoc.id, approverId);
+      const docId = approverModalDoc.id;
+      const res = await signatureService.initiate(docId, approverId);
       showToast(res.message || 'Signature request sent — track it from Document Tracking.', 'success');
       setApproverModalDoc(null);
+      if (activeRequest) {
+        navigate(`/document-tracking?doc=${encodeURIComponent(docId)}`);
+      }
     } catch (err) {
       showToast(err.message || 'Failed to send signature request.', 'error');
     }
@@ -354,10 +425,9 @@ export default function MyDocumentsPage() {
 
   return (
     <div className="my-documents-page">
-      <h1>Generate a Document</h1>
+      <h1>My Documents</h1>
 
-      {/* Active Request Selection Banner */}
-      {activeRequest && (
+      {requestLoadError && (
         <div
           style={{
             display: 'flex',
@@ -365,56 +435,28 @@ export default function MyDocumentsPage() {
             alignItems: 'center',
             flexWrap: 'wrap',
             gap: 12,
-            background: 'var(--bg-secondary)',
-            border: '1px solid var(--border-color)',
-            borderLeft: '3px solid var(--primary)',
-            borderRadius: 8,
-            padding: '12px 18px',
+            padding: '14px 18px',
             marginBottom: 20,
-            boxShadow: 'var(--shadow-sm)',
+            borderRadius: 8,
+            background: 'rgba(239, 68, 68, 0.08)',
+            border: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#B91C1C',
+            fontSize: '0.88rem',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
-            <span style={{ color: 'var(--primary)', marginTop: 2, display: 'flex', alignItems: 'center' }}>
-              <IconGenerate size={16} strokeWidth={2} />
-            </span>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)' }}>
-                Fulfilling Request <strong style={{ fontFamily: 'monospace' }}>{activeRequest.request_number}</strong> for {activeRequest.requester_name}
-                {activeRequest.requester_email && (
-                  <span style={{ color: 'var(--text-secondary)', fontWeight: 400, marginLeft: 6 }}>
-                    ({activeRequest.requester_email})
-                  </span>
-                )}
-              </div>
-              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-                Requested Type: <strong style={{ color: 'var(--text-primary)' }}>{activeRequest.document_type || activeRequest.purpose}</strong>
-                {activeRequest.employee_id && (
-                  <span> · Student/Employee ID: <strong style={{ fontFamily: 'monospace', color: 'var(--primary)' }}>{activeRequest.employee_id}</strong></span>
-                )}
-                <span> — Select any active template below to generate and link document.</span>
-              </div>
-            </div>
+          <div>
+            <strong>Cannot open request:</strong> {requestLoadError}
           </div>
           <button
             type="button"
             className="btn-secondary"
             onClick={() => {
-              setActiveRequest(null);
-              setRecordId('');
-              setPreviewData(null);
-            }}
-            style={{
-              fontSize: '0.78rem',
-              padding: '5px 11px',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 5,
+              setRequestLoadError(null);
+              setSearchParams({}, { replace: true });
+              navigate('/admin/document-requests');
             }}
           >
-            <IconClose size={12} strokeWidth={2.5} />
-            <span>Clear Context</span>
+            Back to Assigned Documents
           </button>
         </div>
       )}
@@ -491,9 +533,11 @@ export default function MyDocumentsPage() {
                 <button type="button" onClick={handlePreview} disabled={loadingPreview} className="btn-secondary">
                   {loadingPreview ? 'Loading…' : 'Preview'}
                 </button>
-                <button type="button" onClick={handleGenerate} disabled={generating || !recordId} className="btn-primary">
-                  {generating ? 'Generating…' : 'Generate PDF'}
-                </button>
+                {isEligibleForRequestGeneration && (
+                  <button type="button" onClick={handleGenerate} disabled={generating || !recordId} className="btn-primary">
+                    {generating ? 'Generating…' : 'Generate PDF'}
+                  </button>
+                )}
               </div>
             </div>
           )}

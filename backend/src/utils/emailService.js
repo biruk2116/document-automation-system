@@ -732,9 +732,10 @@ const templates = {
     generatorName,
     docId,
     reviewUrl,
+    verificationCode,
   }) => ({
     subject:
-      `Document ${docId} has been approved`,
+      `Document ${docId} has been approved & finalized`,
 
     html: `
       <p>
@@ -743,13 +744,69 @@ const templates = {
 
       <p>
         Document <b>${escapeHtml(docId)}</b>
-        has been approved.
+        has been approved, cryptographically signed, verified, and marked as <b>FINAL</b>.
       </p>
+
+      ${verificationCode ? `
+      <p>
+        <b>Public Verification Code:</b> <code>${escapeHtml(verificationCode)}</code>
+      </p>
+      ` : ''}
 
       <p>
         <a href="${escapeHtml(reviewUrl)}">
-          Review the approved document
+          Review the approved &amp; finalized document
         </a>
+      </p>
+    `,
+  }),
+
+
+  /*
+  |--------------------------------------------------------------------------
+  | Recipient Approved Document (Simplified, No Attachment, Secure Link)
+  |--------------------------------------------------------------------------
+  */
+
+  recipientApprovedDocument: ({
+    recipientName,
+    viewUrl,
+  }) => ({
+    subject: 'Your Document Is Ready to View',
+
+    html: `
+      <p>
+        Dear ${escapeHtml(recipientName || 'Recipient')},
+      </p>
+
+      <p>
+        Your document has been successfully approved and is now available.
+      </p>
+
+      <p>
+        You can securely view your document using the link below:
+      </p>
+
+      <p>
+        <a
+          href="${escapeHtml(viewUrl)}"
+          style="
+            display:inline-block;
+            padding:10px 20px;
+            background:#0F2747;
+            color:#ffffff;
+            border-radius:6px;
+            text-decoration:none;
+            font-weight:600;
+          "
+        >
+          View Approved Document
+        </a>
+      </p>
+
+      <p>
+        Thank you,<br/>
+        Document Automation System
       </p>
     `,
   }),

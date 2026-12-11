@@ -136,6 +136,19 @@ export default function TemplateForm({
   const [loadingDataSources, setLoadingDataSources] = useState(false);
   const [fields, setFields] = useState([]);
 
+  // Multi-table mapping state (Single Database Connection -> Multiple Mapped Tables)
+  const [joinedTables, setJoinedTables] = useState(() => {
+    if (initialData?.data_source_config) {
+      const cfg = typeof initialData.data_source_config === 'string'
+        ? JSON.parse(initialData.data_source_config)
+        : initialData.data_source_config;
+      if (Array.isArray(cfg?.joined_tables)) return cfg.joined_tables;
+    }
+    return [];
+  });
+  const [discoveredRels, setDiscoveredRels] = useState([]);
+  const [tableColumnsMap, setTableColumnsMap] = useState({});
+
   // ── User Workflow config ──────────────────────────────────────────────────
   const [workflow, setWorkflow] = useState(() => {
     if (initialData?.workflow_config) {

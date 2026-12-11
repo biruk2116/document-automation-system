@@ -4,13 +4,10 @@ import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { documentRequestService } from '../services/documentRequestService';
 import { ROLES } from '../utils/roles';
-import WorkflowProgressTracker from '../components/common/WorkflowProgressTracker';
 import {
-  IconCheck,
   IconClose,
   IconGenerate,
   IconAssign,
-  IconMessage,
   IconTrash,
   IconArrowLeft,
   IconClipboard,
@@ -86,10 +83,12 @@ export default function SuperAdminReviewPage() {
   const { showToast } = useToast();
 
   const isSuperAdmin = user?.role === ROLES.SUPER_ADMIN || user?.role === ROLES.SYSTEM_ADMIN;
+  const isGenerator = user?.role === ROLES.GENERATOR;
 
   const [request, setRequest] = useState(null);
   const [generators, setGenerators] = useState([]);
   const [loading, setLoading] = useState(true);
+  const isAssignedGenerator = isGenerator && Boolean(request) && Number(request.assigned_to) === Number(user?.id);
 
   // Rejection Modal
   const [showRejectModal, setShowRejectModal] = useState(false);
@@ -105,11 +104,6 @@ export default function SuperAdminReviewPage() {
   const [assignmentDueDate, setAssignmentDueDate] = useState('');
   const [assignmentInstructions, setAssignmentInstructions] = useState('');
   const [assigning, setAssigning] = useState(false);
-
-  // Clarification Modal
-  const [showClarifyModal, setShowClarifyModal] = useState(false);
-  const [clarifyMessage, setClarifyMessage] = useState('');
-  const [clarifying, setClarifying] = useState(false);
 
   // Delete Request Confirmation Modal
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -148,16 +142,6 @@ export default function SuperAdminReviewPage() {
   }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Actions
-  const handleValidate = async () => {
-    try {
-      await documentRequestService.validateRequest(request.id);
-      showToast('Request validated. Status marked as Under Review.', 'success');
-      await loadDetails(true);
-    } catch (err) {
-      showToast(err.message || 'Failed to validate request.', 'error');
-    }
-  };
-
   const handleConfirmRejection = async (e) => {
     e.preventDefault();
     if (!rejectionExplanation.trim()) {
@@ -205,25 +189,6 @@ export default function SuperAdminReviewPage() {
     }
   };
 
-  const handleConfirmClarify = async (e) => {
-    e.preventDefault();
-    if (!clarifyMessage.trim()) {
-      showToast('Please specify what clarification is required.', 'error');
-      return;
-    }
-    setClarifying(true);
-    try {
-      await documentRequestService.requestMoreInfo(request.id, clarifyMessage.trim());
-      showToast('Clarification request sent to recipient.', 'success');
-      setShowClarifyModal(false);
-      await loadDetails(true);
-    } catch (err) {
-      showToast(err.message || 'Failed to request clarification.', 'error');
-    } finally {
-      setClarifying(false);
-    }
-  };
-
   const handleConfirmDelete = async () => {
     if (!request) return;
     setDeleting(true);
@@ -237,8 +202,6 @@ export default function SuperAdminReviewPage() {
       setDeleting(false);
     }
   };
-
-  const stages = request?.workflow_progress?.stages || [];
 
   if (loading && !request) {
     return (
@@ -431,7 +394,50 @@ export default function SuperAdminReviewPage() {
               </span>
             </div>
           )}
+
+          {request.priority && (
+            <div>
+              <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+                Priority
+              </span>
+              <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+                {request.priority}
+              </span>
+            </div>
+          )}
+
+          {request.due_date && (
+            <div>
+              <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+                Due Date
+              </span>
+              <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+                {formatDateTime(request.due_date)}
+              </span>
+            </div>
+          )}
         </div>
+
+        {request.assignment_instructions && (
+          <div style={{ marginTop: 10 }}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600, marginBottom: 4 }}>
+              Assignment Instructions
+            </span>
+            <div
+              style={{
+                background: 'var(--bg-primary)',
+                border: '1px solid var(--border-color)',
+                borderRadius: 6,
+                padding: '9px 14px',
+                color: 'var(--text-primary)',
+                fontSize: '0.84rem',
+                lineHeight: 1.45,
+              }}
+            >
+              {request.assignment_instructions}
+            </div>
+          </div>
+        )}
 
         {/* Description / Purpose */}
         <div style={{ marginTop: 10 }}>
@@ -464,13 +470,6 @@ export default function SuperAdminReviewPage() {
             </div>
           </div>
         )}
-      </div>
-
-      {/* ======================================================== */}
-      {/* COMPACT REAL-TIME WORKFLOW PROGRESS TRACKER              */}
-      {/* ======================================================== */}
-      <div style={{ marginBottom: 16 }}>
-        <WorkflowProgressTracker stages={stages} request={request} />
       </div>
 
       {/* Rejection Details Banner if Rejected */}
@@ -535,41 +534,15 @@ export default function SuperAdminReviewPage() {
               display: 'flex',
               gap: 8,
               alignItems: 'center',
-              flexWrap: 'nowrap',
-              overflowX: 'auto',
-              paddingBottom: 2,
+              flexWrap: 'wrap',
             }}
           >
-            {/* 1. Validate Request (when Submitted or Pending) */}
-            {['Submitted', 'Pending'].includes(request.status) && (
+            {/* 1. Generate Directly */}
+            {!['Delivered', 'Rejected', 'Archived'].includes(request.status) && !request.generated_doc_id && (
               <button
                 type="button"
                 className="btn-primary"
-                onClick={handleValidate}
-                style={{
-                  background: '#10B981',
-                  borderColor: '#059669',
-                  fontSize: '0.78rem',
-                  padding: '5px 11px',
-                  fontWeight: 600,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0,
-                }}
-              >
-                <IconCheck size={13} strokeWidth={2.5} />
-                <span>Validate Request</span>
-              </button>
-            )}
-
-            {/* 2. Generate Directly */}
-            {!['Delivered', 'Archived'].includes(request.status) && (
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => navigate('/documents', { state: { activeRequest: request } })}
+                onClick={() => navigate(`/documents?requestId=${encodeURIComponent(request.id)}`, { state: { activeRequest: request } })}
                 style={{
                   fontSize: '0.78rem',
                   padding: '5px 11px',
@@ -586,7 +559,7 @@ export default function SuperAdminReviewPage() {
               </button>
             )}
 
-            {/* 3. Assign to Generator */}
+            {/* 2. Assign to Generator */}
             {!['Delivered', 'Archived'].includes(request.status) && (
               <button
                 type="button"
@@ -617,35 +590,7 @@ export default function SuperAdminReviewPage() {
               </button>
             )}
 
-            {/* 4. Request More Info */}
-            {!['Delivered', 'Archived'].includes(request.status) && (
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  setClarifyMessage('');
-                  setShowClarifyModal(true);
-                }}
-                style={{
-                  fontSize: '0.78rem',
-                  padding: '5px 11px',
-                  fontWeight: 600,
-                  background: 'var(--bg-primary)',
-                  color: 'var(--text-primary)',
-                  borderColor: 'var(--border-color)',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0,
-                }}
-              >
-                <IconMessage size={13} strokeWidth={2} />
-                <span>Request Info</span>
-              </button>
-            )}
-
-            {/* 5. Reject Request */}
+            {/* 3. Reject Request */}
             {!['Delivered', 'Rejected', 'Archived'].includes(request.status) && (
               <button
                 type="button"
@@ -711,6 +656,39 @@ export default function SuperAdminReviewPage() {
               <span>Delete Request</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Generator Action: Navigate directly to My Documents without generating first */}
+      {!isSuperAdmin && isAssignedGenerator && ['Assigned', 'In Progress'].includes(request.status) && !request.generated_doc_id && (
+        <div
+          style={{
+            background: 'var(--bg-secondary)',
+            border: '1px solid var(--border-color)',
+            borderRadius: 10,
+            padding: '16px 20px',
+            boxShadow: 'var(--shadow-sm)',
+            marginBottom: 20,
+            display: 'flex',
+            justifyContent: 'flex-end',
+          }}
+        >
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => navigate(`/documents?requestId=${encodeURIComponent(request.id)}`)}
+            style={{
+              fontSize: '0.82rem',
+              padding: '7px 16px',
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <IconGenerate size={14} strokeWidth={2.2} />
+            <span>Generate</span>
+          </button>
         </div>
       )}
 
@@ -865,88 +843,7 @@ export default function SuperAdminReviewPage() {
       )}
 
       {/* ======================================================== */}
-      {/* MODAL 2: REQUEST CLARIFICATION                           */}
-      {/* ======================================================== */}
-      {showClarifyModal && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0,0,0,0.6)',
-            zIndex: 1000,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 20,
-          }}
-        >
-          <div
-            style={{
-              background: 'var(--bg-secondary)',
-              borderRadius: 10,
-              maxWidth: 480,
-              width: '100%',
-              padding: '20px 24px',
-              border: '1px solid var(--border-color)',
-              boxShadow: 'var(--shadow-overlay)',
-            }}
-          >
-            <h3 style={{ margin: '0 0 8px', fontSize: '1.05rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-              Request Information from Recipient
-            </h3>
-            <p style={{ margin: '0 0 12px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-              Recipient will be notified by email and in the dashboard to clarify or submit missing details.
-            </p>
-
-            <form onSubmit={handleConfirmClarify}>
-              <div style={{ marginBottom: 16 }}>
-                <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
-                  Message to Recipient <span style={{ color: '#EF4444' }}>*</span>
-                </label>
-                <textarea
-                  rows={4}
-                  value={clarifyMessage}
-                  onChange={(e) => setClarifyMessage(e.target.value)}
-                  placeholder="Specify what information or details are needed…"
-                  required
-                  style={{
-                    width: '100%',
-                    padding: '7px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--bg-primary)',
-                    color: 'var(--text-primary)',
-                    fontSize: '0.84rem',
-                    boxSizing: 'border-box',
-                  }}
-                />
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => setShowClarifyModal(false)}
-                  style={{ padding: '6px 14px', fontSize: '0.82rem' }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary"
-                  disabled={clarifying}
-                  style={{ padding: '6px 16px', fontSize: '0.82rem', fontWeight: 700 }}
-                >
-                  {clarifying ? 'Sending…' : 'Send Request'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ======================================================== */}
-      {/* MODAL 3: REJECT REQUEST                                  */}
+      {/* MODAL 2: REJECT REQUEST                                  */}
       {/* ======================================================== */}
       {showRejectModal && (
         <div

@@ -8,8 +8,8 @@ export default function Navbar({ onToggleSidebar, sidebarOpen }) {
   const navigate = useNavigate();
 
   const handleLogout = async () => {
+    navigate('/login', { replace: true, state: null });
     await logout();
-    navigate('/login', { replace: true });
   };
 
   return (

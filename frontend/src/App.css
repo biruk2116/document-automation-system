@@ -2600,9 +2600,9 @@ input::-ms-clear {
 @keyframes notif-badge-pop { 0% { transform: scale(0.4); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
 /* Critical fix: --shadow-lg is 'none' in the design tokens, so we override with an explicit shadow */
 .notif-dropdown {
-  position: absolute; right: 0; top: 46px; width: 320px; max-height: 420px; overflow-y: auto;
+  position: absolute; right: 0; top: calc(100% + 4px); width: 300px; max-height: 320px; overflow-y: auto;
   background: var(--bg-surface); border-radius: var(--radius-lg);
-  box-shadow: 0 8px 30px rgba(0,0,0,0.18), 0 2px 8px rgba(0,0,0,0.10);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.16), 0 2px 8px rgba(0,0,0,0.08);
   z-index: 1500; border: 1px solid var(--border);
   animation: notif-dropdown-in 0.15s ease-out;
 }
@@ -3130,7 +3130,7 @@ h3 { font-size: clamp(0.9rem, 2.2vw, 1.05rem); }
 .verify-input-row .btn-primary { width: 100%; }
 
 /* Notification dropdown */
-.notif-dropdown { width: min(320px, calc(100vw - 16px)); right: 0; }
+.notif-dropdown { width: min(300px, calc(100vw - 24px)); right: 0; }
 
 /* Toast */
 .toast-stack { right: 10px; left: 10px; bottom: 10px; }
@@ -3207,7 +3207,7 @@ h3 { font-size: clamp(0.9rem, 2.2vw, 1.05rem); }
   .modal-panel { max-width: 640px; }
   .modal-panel-wide { max-width: 860px; }
   .template-form-meta { grid-template-columns: repeat(2, 1fr); }
-  .notif-dropdown { width: 320px; right: 0; }
+  .notif-dropdown { width: 300px; right: 0; }
   .toast-stack { right: 20px; left: auto; bottom: 20px; }
   .toast { min-width: 220px; width: auto; }
   .profile-modal-overlay { padding: calc(var(--navbar-height) + 16px) 24px 24px; align-items: flex-start; justify-content: flex-end; }

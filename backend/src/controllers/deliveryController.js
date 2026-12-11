@@ -126,14 +126,23 @@ async function markHandDelivered(req, res) {
     if (!isOwner && !isAdmin) {
       return res.status(403).json({ success: false, message: 'You can only mark your own documents as hand-delivered.' });
     }
-    if (!['signed', 'delivered'].includes(doc.status)) {
-      return res.status(409).json({ success: false, message: 'Only signed or delivered documents can be marked as hand-delivered.' });
+    if (!['final', 'signed', 'delivered'].includes(doc.status)) {
+      return res.status(409).json({ success: false, message: 'Only finalized, signed, or delivered documents can be marked as hand-delivered.' });
     }
     await pool.query(
       `UPDATE generated_docs SET status = 'delivered' WHERE id = ?`,
       [id]
     );
     await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [id]).catch(() => {});
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(id, {
+        actionName: 'DOCUMENT_DELIVERED',
+        toStatus: 'Delivered',
+        changedBy: req.user.id,
+        userFacingMessage: 'Document marked as hand-delivered to recipient.',
+      });
+    } catch { /* ignore */ }
     await recordAudit({ userId: req.user.id, docId: Number(id), action: 'DELIVER', details: { event: 'hand_delivered' }, req });
     return res.status(200).json({ success: true, message: 'Marked as hand-delivered.' });
   } catch (err) {

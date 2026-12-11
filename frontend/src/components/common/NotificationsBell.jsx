@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { notificationService } from '../../services/notificationService';
 import { useToast } from '../../hooks/useToast';
 import { useAuth } from '../../hooks/useAuth';
+import { resolveNotificationDestination } from '../../utils/notificationNavigation';
+import { connectAuthenticatedSse } from '../../utils/sseClient';
 
 const LABELS = {
   request_alert: 'Document Request Alert',
@@ -67,6 +69,7 @@ export default function NotificationsBell() {
 
   const unreadNotifications = notifications.filter((n) => !n.is_read);
   const unreadCount = unreadNotifications.length;
+  const isAdminOrGen = ['super_admin', 'system_admin', 'generator'].includes(user?.role);
 
   const load = () => {
     notificationService.getAll()
@@ -80,18 +83,30 @@ export default function NotificationsBell() {
 
   useEffect(() => {
     load();
-    // Real-time polling every 8-10 seconds
-    const interval = setInterval(load, 8000);
+    const interval = setInterval(load, 15000);
     const onFocus = () => load();
     const onRefresh = () => load();
     window.addEventListener('focus', onFocus);
     window.addEventListener('notification:refresh', onRefresh);
+
+    const closeSse = user
+      ? connectAuthenticatedSse('/notifications/stream', {
+          onEvent: (eventName) => {
+            if (eventName === 'notification_created' || eventName === 'request_progress') {
+              load();
+            }
+          },
+          onOpen: () => load(),
+        })
+      : null;
+
     return () => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('notification:refresh', onRefresh);
+      if (closeSse) closeSse();
     };
-  }, []);
+  }, [user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -101,6 +116,14 @@ export default function NotificationsBell() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const persistNotificationRead = async (n) => {
+    if (n.notification_type === 'request_alert') {
+      await notificationService.markReadById(n.id);
+    } else {
+      await notificationService.markRead(n.notification_type, n.id);
+    }
+  };
+
   const handleDismissNotification = async (e, n) => {
     e.stopPropagation();
     // Optimistic removal from state
@@ -108,7 +131,7 @@ export default function NotificationsBell() {
       prev.filter((item) => !(item.id === n.id && item.notification_type === n.notification_type))
     );
     try {
-      if (n.notification_type === 'request_alert' || typeof n.id === 'number') {
+      if (n.notification_type === 'request_alert') {
         await notificationService.dismissById(n.id);
       } else {
         await notificationService.dismiss(n.notification_type, n.id);
@@ -121,7 +144,7 @@ export default function NotificationsBell() {
   const handleMarkAsRead = async (e, n) => {
     e.stopPropagation();
     try {
-      // Optimistic update
+      await persistNotificationRead(n);
       setNotifications((prev) =>
         prev.map((item) =>
           item.id === n.id && item.notification_type === n.notification_type
@@ -129,22 +152,19 @@ export default function NotificationsBell() {
             : item
         )
       );
-
-      if (n.notification_type === 'request_alert' || typeof n.id === 'number') {
-        await notificationService.markReadById(n.id);
-      } else {
-        await notificationService.markRead(n.notification_type, n.id);
-      }
     } catch {
-      // Non-fatal
+      showToast('Could not mark notification as read.', 'error');
     }
   };
 
   const handleMarkAllAsRead = async () => {
     setMarkingAll(true);
     try {
+      const derivedKeys = unreadNotifications
+        .filter((n) => n.notification_type !== 'request_alert')
+        .map((n) => n.notification_key || `${n.notification_type}-${n.id}`);
+      await notificationService.markAllRead(derivedKeys);
       setNotifications((prev) => prev.map((item) => ({ ...item, is_read: true })));
-      await notificationService.markAllRead();
       showToast('All notifications marked as read.', 'success');
     } catch (err) {
       showToast('Could not mark all as read.', 'error');
@@ -155,54 +175,39 @@ export default function NotificationsBell() {
 
   const handleOpenNotification = async (n) => {
     try {
-      setOpen(false);
-      const isAdmin = user?.role === 'super_admin' || user?.role === 'system_admin';
+      const dest = resolveNotificationDestination(n, user);
 
-      // Direct document request navigation — navigate directly to full review page
-      if (n.request_id) {
-        navigate(isAdmin ? `/admin/document-requests/${n.request_id}` : `/my-requests/${n.request_id}`);
-      } else if (n.target_url) {
-        if (n.target_url.includes('/admin/document-requests?request=')) {
-          const reqId = n.target_url.split('?request=')[1];
-          navigate(isAdmin ? `/admin/document-requests/${reqId}` : `/my-requests/${reqId}`);
-        } else if (n.target_url.startsWith('/admin/document-requests/')) {
-          const reqId = n.target_url.replace('/admin/document-requests/', '');
-          navigate(isAdmin ? `/admin/document-requests/${reqId}` : `/my-requests/${reqId}`);
-        } else {
-          navigate(n.target_url);
-        }
-      } else if (n.notification_type === 'password_reset_requested_notify' || n.notification_type === 'password_reset_completed_notify') {
-        // System notifications
-      } else if (n.notification_type === 'your_document_rejected' || n.notification_type === 'your_document_approved') {
-        if (n.notify_token) {
-          navigate(`/document-view/${encodeURIComponent(n.notify_token)}`);
-        } else if (n.doc_id) {
-          navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}&action=view_rejection`);
-        }
-      } else if (n.notification_type === 'recipient_response_notify' || n.notification_type === 'recipient_signed_notify' || n.notification_type === 'delivery_confirmed_notify') {
-        if (n.doc_id) navigate(`/workflow-result?doc=${encodeURIComponent(n.doc_id)}`);
-      } else if (n.notification_type === 'awaiting_your_signature') {
-        const requestId = n.signature_request_id || n.id;
-        navigate(`/approvals?open=${encodeURIComponent(requestId)}`);
-      } else if (n.notification_type === 'ownership_rejected_notify') {
-        if (n.doc_id) navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}&action=view_rejection`);
-      } else if (n.doc_id) {
-        navigate(`/document-tracking?doc=${encodeURIComponent(n.doc_id)}`);
+      if (dest.unavailable) {
+        setOpen(false);
+        showToast(dest.reason || 'This resource is no longer available.', 'warning');
+        return;
       }
 
-      // Mark as read
+      if (!dest.authorized) {
+        setOpen(false);
+        showToast(dest.reason || 'You do not have permission to open this notification.', 'error');
+        return;
+      }
+
+      setOpen(false);
+
+      if (dest.url) {
+        navigate(dest.url);
+      }
+
+      // Mark as READ persistently only AFTER navigation/handling succeeded
       if (!n.is_read) {
-        setNotifications((prev) =>
-          prev.map((item) =>
-            item.id === n.id && item.notification_type === n.notification_type
-              ? { ...item, is_read: true }
-              : item
-          )
-        );
-        if (n.notification_type === 'request_alert' || typeof n.id === 'number') {
-          notificationService.markReadById(n.id).catch(() => {});
-        } else {
-          notificationService.markRead(n.notification_type, n.id).catch(() => {});
+        try {
+          await persistNotificationRead(n);
+          setNotifications((prev) =>
+            prev.map((item) =>
+              item.id === n.id && item.notification_type === n.notification_type
+                ? { ...item, is_read: true }
+                : item
+            )
+          );
+        } catch {
+          // Retry silently without breaking navigation
         }
       }
     } catch (error) {
@@ -230,13 +235,14 @@ export default function NotificationsBell() {
           style={{
             position: 'absolute',
             right: 0,
-            top: 'calc(100% + 8px)',
-            width: 360,
-            maxHeight: 480,
+            top: 'calc(100% + 4px)',
+            width: 300,
+            maxWidth: 'calc(100vw - 24px)',
+            maxHeight: 320,
             overflowY: 'auto',
             background: 'var(--bg-primary, #ffffff)',
-            borderRadius: 12,
-            boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.2), 0 8px 10px -6px rgba(0, 0, 0, 0.1)',
+            borderRadius: 10,
+            boxShadow: '0 8px 20px -4px rgba(0, 0, 0, 0.16), 0 4px 8px -4px rgba(0, 0, 0, 0.08)',
             border: '1px solid var(--border-color, #e2e8f0)',
             zIndex: 1200,
             padding: 0,
@@ -244,16 +250,16 @@ export default function NotificationsBell() {
         >
           {/* Header */}
           <div style={{
-            padding: '12px 16px',
+            padding: '8px 12px',
             borderBottom: '1px solid var(--border-color, #e2e8f0)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
             background: 'var(--bg-secondary, #f8fafc)',
-            borderTopLeftRadius: 12,
-            borderTopRightRadius: 12,
+            borderTopLeftRadius: 10,
+            borderTopRightRadius: 10,
           }}>
-            <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary, #0f172a)' }}>
+            <div style={{ fontWeight: 700, fontSize: '0.8rem', color: 'var(--text-primary, #0f172a)' }}>
               Notifications {unreadCount > 0 && `(${unreadCount} unread)`}
             </div>
             {unreadCount > 0 && (
@@ -265,7 +271,7 @@ export default function NotificationsBell() {
                   background: 'none',
                   border: 'none',
                   color: 'var(--primary, #2563eb)',
-                  fontSize: '0.78rem',
+                  fontSize: '0.72rem',
                   fontWeight: 600,
                   cursor: 'pointer',
                   padding: 0,
@@ -278,7 +284,7 @@ export default function NotificationsBell() {
 
           {/* List items */}
           {unreadNotifications.length === 0 ? (
-            <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-secondary, #64748b)', fontSize: '0.88rem' }}>
+            <div style={{ padding: '18px 12px', textAlign: 'center', color: 'var(--text-secondary, #64748b)', fontSize: '0.8rem' }}>
               No new notifications.
             </div>
           ) : (
@@ -287,27 +293,29 @@ export default function NotificationsBell() {
                 key={`${n.notification_type}-${n.id}`}
                 onClick={() => handleOpenNotification(n)}
                 style={{
-                  padding: '12px 16px',
+                  padding: '8px 12px',
                   borderBottom: '1px solid var(--border-color, #f1f5f9)',
                   cursor: 'pointer',
                   transition: 'background 0.15s ease',
                   background: 'var(--bg-primary, #ffffff)',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 4,
+                  gap: 2,
                   textAlign: 'left',
                 }}
                 onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-secondary, #f8fafc)'; }}
                 onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--bg-primary, #ffffff)'; }}
               >
                 {/* Top line: Sender and Status dot + Dismiss X Button */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary, #0f172a)' }}>
-                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#2563eb', display: 'inline-block' }} />
-                    {n.sender_name ? `From: ${n.sender_name}` : labelFor(n, user?.id)}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-primary, #0f172a)', minWidth: 0 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#2563eb', display: 'inline-block', flexShrink: 0 }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {n.sender_name ? `From: ${n.sender_name}` : labelFor(n, user?.id)}
+                    </span>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary, #94a3b8)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary, #94a3b8)' }}>
                       {new Date(n.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                     </span>
                     <button
@@ -318,8 +326,8 @@ export default function NotificationsBell() {
                         border: 'none',
                         color: 'var(--text-secondary, #94a3b8)',
                         cursor: 'pointer',
-                        padding: '2px 4px',
-                        fontSize: '0.85rem',
+                        padding: '1px 3px',
+                        fontSize: '0.76rem',
                         lineHeight: 1,
                         borderRadius: 4,
                         display: 'inline-flex',
@@ -340,45 +348,46 @@ export default function NotificationsBell() {
                 {/* Clean, concise notification item (Do not display request details inside dropdown) */}
                 {n.notification_type === 'request_alert' ? (
                   <div>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-primary, #0f172a)' }}>
+                    <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-primary, #0f172a)', lineHeight: 1.3 }}>
                       New Document Request: <span style={{ color: 'var(--primary, #2563eb)' }}>{n.document_type || 'Official Document'}</span>
                       {n.request_number && <span style={{ fontFamily: 'monospace', marginLeft: 4, fontWeight: 700 }}>({n.request_number})</span>}
                     </div>
-                    <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary, #64748b)', marginTop: 2 }}>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary, #64748b)', marginTop: 1 }}>
                       Submitted by {n.requester_name || n.sender_name || 'Recipient'}
                     </div>
                   </div>
                 ) : (
                   <>
                     {(n.request_title || n.request_number || n.doc_uuid) && (
-                      <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--primary, #2563eb)' }}>
+                      <div style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--primary, #2563eb)', lineHeight: 1.3 }}>
                         {n.request_title ? `${n.request_title} ` : ''}
                         {n.request_number ? `(${n.request_number})` : (n.doc_uuid || '')}
                       </div>
                     )}
-                    <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary, #475569)', lineHeight: 1.35 }}>
+                    <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary, #475569)', lineHeight: 1.3 }}>
                       {n.message || (n.notification_type === 'your_document_rejected' ? 'Your generated document was rejected.' : 'You have a document awaiting your action.')}
                     </div>
                   </>
                 )}
 
                 {/* Bottom navigation link and Mark as read (NO decision buttons) */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-                  <span style={{ fontSize: '0.74rem', color: 'var(--primary, #2563eb)', fontWeight: 600 }}>
-                    → {n.notification_type === 'request_alert' ? (isAdmin ? 'Review Request in Full Page' : 'Track Request in Full Page') : 'Open'}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+                  <span style={{ fontSize: '0.7rem', color: 'var(--primary, #2563eb)', fontWeight: 600 }}>
+                    → {n.notification_type === 'request_alert' ? (isAdminOrGen ? 'Review Request in Full Page' : 'Track Request in Full Page') : 'Open'}
                   </span>
                   <button
                     type="button"
                     onClick={(e) => handleMarkAsRead(e, n)}
                     style={{
-                      padding: '2px 8px',
-                      fontSize: '0.72rem',
+                      padding: '1px 6px',
+                      fontSize: '0.68rem',
                       borderRadius: 4,
                       border: '1px solid var(--border-color, #cbd5e1)',
                       background: 'var(--bg-secondary, #f1f5f9)',
                       color: 'var(--text-secondary, #475569)',
                       cursor: 'pointer',
                       fontWeight: 600,
+                      lineHeight: 1.4,
                     }}
                     title="Mark this notification as read"
                   >

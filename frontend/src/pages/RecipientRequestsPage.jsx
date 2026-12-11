@@ -1,14 +1,14 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { documentRequestService } from '../services/documentRequestService';
-import { documentService } from '../services/templateService';
 import WorkflowProgressTracker from '../components/common/WorkflowProgressTracker';
+import { resolveRecipientDeliveryStatus } from '../utils/recipientDeliveryStatus';
+import { connectAuthenticatedSse } from '../utils/sseClient';
 import {
   IconPlus,
   IconTimeline,
-  IconDownload,
   IconDocument,
   IconClose,
   IconEdit,
@@ -17,20 +17,10 @@ import {
   IconCheck,
 } from '../components/common/ActionIcons';
 
-const STATUS_CONFIG = {
-  Submitted: { label: 'Submitted', color: '#6366F1', bg: 'rgba(99, 102, 241, 0.12)', border: 'rgba(99, 102, 241, 0.35)' },
-  Pending: { label: 'Pending Review', color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.12)', border: 'rgba(245, 158, 11, 0.35)' },
-  'Under Review': { label: 'Under Review', color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.12)', border: 'rgba(245, 158, 11, 0.35)' },
-  'Info Requested': { label: 'Action Needed: Clarification', color: '#EC4899', bg: 'rgba(236, 72, 153, 0.12)', border: 'rgba(236, 72, 153, 0.35)' },
-  Assigned: { label: 'Assigned to Generator', color: '#8B5CF6', bg: 'rgba(139, 92, 246, 0.12)', border: 'rgba(139, 92, 246, 0.35)' },
-  'In Progress': { label: 'In Progress', color: '#3B82F6', bg: 'rgba(59, 130, 246, 0.12)', border: 'rgba(59, 130, 246, 0.35)' },
-  Approved: { label: 'Approved', color: '#10B981', bg: 'rgba(16, 185, 129, 0.12)', border: 'rgba(16, 185, 129, 0.35)' },
-  Delivered: { label: 'Delivered & Ready', color: '#059669', bg: 'rgba(5, 150, 105, 0.12)', border: 'rgba(5, 150, 105, 0.35)' },
-  Rejected: { label: 'Rejected', color: '#EF4444', bg: 'rgba(239, 68, 68, 0.12)', border: 'rgba(239, 68, 68, 0.35)' },
-};
-
-function getStatusBadge(st) {
-  const conf = STATUS_CONFIG[st] || STATUS_CONFIG['Pending'];
+function getStatusBadge(stOrReq) {
+  const info = typeof stOrReq === 'object' && stOrReq !== null
+    ? resolveRecipientDeliveryStatus(stOrReq)
+    : resolveRecipientDeliveryStatus({ status: stOrReq });
   return (
     <span
       style={{
@@ -40,14 +30,14 @@ function getStatusBadge(st) {
         borderRadius: 14,
         fontSize: '0.74rem',
         fontWeight: 700,
-        color: conf.color,
-        background: conf.bg,
-        border: `1px solid ${conf.border}`,
+        color: info.color,
+        background: info.bg,
+        border: `1px solid ${info.border}`,
         whiteSpace: 'nowrap',
       }}
     >
-      <span style={{ width: 6, height: 6, borderRadius: '50%', background: conf.color, marginRight: 6 }} />
-      {conf.label}
+      <span style={{ width: 6, height: 6, borderRadius: '50%', background: info.color, marginRight: 6 }} />
+      {info.label}
     </span>
   );
 }
@@ -77,7 +67,6 @@ export default function RecipientRequestsPage() {
   const [requests, setRequests] = useState([]);
   const [requestTypes, setRequestTypes] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [downloadingId, setDownloadingId] = useState(null);
 
   // Form toggle & state (strictly: Document Type, Student/Employee ID, Description)
   const [showNewRequestForm, setShowNewRequestForm] = useState(false);
@@ -96,6 +85,8 @@ export default function RecipientRequestsPage() {
   );
   const [timelineData, setTimelineData] = useState(null);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
+  const lastProgressSeqRef = useRef({});
 
   // Edit Modal State (Recipient managing submitted request)
   const [editItem, setEditItem] = useState(null);
@@ -146,16 +137,64 @@ export default function RecipientRequestsPage() {
   };
 
   useEffect(() => {
+    if (!user) return undefined;
     loadData();
 
-    // Auto-poll status updates in real-time every 4 seconds without manual refresh
-    const timer = setInterval(() => loadData(true), 4000);
+    // Real-time SSE connection scoped strictly to this authenticated recipient
+    const disconnectSse = connectAuthenticatedSse('/document-requests/my/stream', {
+      onEvent: (eventName, payload) => {
+        if (eventName === 'connected') {
+          setSseConnected(true);
+          return;
+        }
+        if (eventName === 'request_progress' && payload?.request) {
+          setSseConnected(true);
+          const updatedReq = payload.request;
+          const reqIdKey = String(updatedReq.id);
+          const incomingSeq = Number(payload.sequence || 0);
+          const prevSeq = Number(lastProgressSeqRef.current[reqIdKey] || 0);
+          if (incomingSeq > 0 && incomingSeq <= prevSeq) {
+            return; // Ignore duplicate or out-of-order SSE updates
+          }
+          if (incomingSeq > 0) {
+            lastProgressSeqRef.current[reqIdKey] = incomingSeq;
+          }
 
-    // Refresh immediately when window regains focus
+          setRequests((prev) => {
+            const exists = prev.some((item) => Number(item.id) === Number(updatedReq.id));
+            if (!exists) return [updatedReq, ...prev];
+            return prev.map((item) => (Number(item.id) === Number(updatedReq.id) ? { ...item, ...updatedReq } : item));
+          });
+          setTimelineData((prev) => {
+            if (!prev?.request || Number(prev.request.id) !== Number(updatedReq.id)) return prev;
+            return {
+              ...prev,
+              request: { ...prev.request, ...updatedReq },
+              workflow: payload.workflow_progress || updatedReq.workflow_progress || prev.workflow,
+              stages: payload.workflow_progress?.stages || updatedReq.workflow_progress?.stages || prev.stages,
+            };
+          });
+        }
+      },
+      onStatusChange: (connected) => setSseConnected(connected),
+      onReconnect: () => {
+        loadData(true);
+        if (trackRequestId) {
+          documentRequestService
+            .getTimeline(trackRequestId)
+            .then((res) => setTimelineData(res.data))
+            .catch(() => {});
+        }
+      },
+    });
+
+    // Lightweight safety net sync + instant focus re-sync
+    const timer = setInterval(() => loadData(true), 20000);
     const handleFocus = () => loadData(true);
     window.addEventListener('focus', handleFocus);
 
     return () => {
+      disconnectSse();
       clearInterval(timer);
       window.removeEventListener('focus', handleFocus);
     };
@@ -230,29 +269,23 @@ export default function RecipientRequestsPage() {
     }
   };
 
-  // Start Delete (Enforces strict status stage protection)
+  // Open Delete confirmation dialog for an individual request
   const handleStartDelete = (reqItem) => {
-    if (!reqItem || !['Submitted', 'Pending'].includes(reqItem.status)) {
-      showToast('This request has already progressed and can no longer be deleted.', 'error');
-      return;
-    }
+    if (!reqItem || !reqItem.id) return;
     setDeleteItem(reqItem);
   };
 
-  // Confirm Delete
+  // Confirm Delete (strictly deletes only the selected request ID)
   const handleConfirmDelete = async () => {
-    if (!deleteItem) return;
-    if (!['Submitted', 'Pending'].includes(deleteItem.status)) {
-      showToast('This request has already progressed and can no longer be deleted.', 'error');
-      setDeleteItem(null);
-      return;
-    }
+    if (!deleteItem || !deleteItem.id) return;
+    const targetId = deleteItem.id;
     setDeleting(true);
     try {
-      await documentRequestService.deleteRequest(deleteItem.id);
-      showToast('Request cancelled and deleted successfully.', 'success');
+      await documentRequestService.deleteRequest(targetId);
+      showToast('Request deleted successfully.', 'success');
       setDeleteItem(null);
-      if (trackRequestId === deleteItem.id) {
+      setRequests((prev) => prev.filter((item) => Number(item.id) !== Number(targetId)));
+      if (Number(trackRequestId) === Number(targetId)) {
         setTrackRequestId(null);
         navigate('/my-requests');
       }
@@ -298,20 +331,6 @@ export default function RecipientRequestsPage() {
       showToast(err.message || 'Failed to submit document request. Please try again.', 'error');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  // Direct PDF Download with authorization token
-  const handleDownloadDoc = async (docId) => {
-    if (!docId) return;
-    setDownloadingId(docId);
-    try {
-      await documentService.download(docId);
-      showToast('Download started.', 'success');
-    } catch (err) {
-      showToast(err.message || 'Failed to download document PDF.', 'error');
-    } finally {
-      setDownloadingId(null);
     }
   };
 
@@ -609,20 +628,20 @@ export default function RecipientRequestsPage() {
               </div>
               <div>
                 <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                  Cancel and Delete Request?
+                  Delete Document Request?
                 </h3>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                  This action cancels your submission
+                  This action removes only the selected request
                 </span>
               </div>
             </div>
 
             <p style={{ margin: '0 0 12px', fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-              Are you sure you want to cancel request{' '}
+              Are you sure you want to delete request{' '}
               <strong style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>
                 {deleteItem.request_number}
               </strong>{' '}
-              for <strong>{deleteItem.document_type}</strong>?
+              for <strong>{deleteItem.document_type || deleteItem.template_name || 'Official Document'}</strong>?
             </p>
             <div
               style={{
@@ -635,13 +654,14 @@ export default function RecipientRequestsPage() {
                 marginBottom: 18,
               }}
             >
-              Once cancelled, this request will be removed from your active requests. Historical audit records will be preserved.
+              Only this selected request will be removed from your requests list. Other requests and historical audit records remain intact.
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
               <button
                 type="button"
                 className="btn-secondary"
+                disabled={deleting}
                 onClick={() => setDeleteItem(null)}
                 style={{
                   padding: '7px 16px',
@@ -651,7 +671,7 @@ export default function RecipientRequestsPage() {
                   borderColor: 'var(--border-color)',
                 }}
               >
-                Keep Request
+                Cancel
               </button>
               <button
                 type="button"
@@ -933,8 +953,8 @@ export default function RecipientRequestsPage() {
           </button>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Live Workflow Status:</span>
-            {activeTrackingRequest && getStatusBadge(activeTrackingRequest.status)}
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Live Delivery Status:</span>
+            {activeTrackingRequest && getStatusBadge(activeTrackingRequest)}
           </div>
         </div>
 
@@ -1010,7 +1030,7 @@ export default function RecipientRequestsPage() {
                     >
                       {activeTrackingRequest.request_number || `REQ-${activeTrackingRequest.id}`}
                     </span>
-                    {getStatusBadge(activeTrackingRequest.status)}
+                    {getStatusBadge(activeTrackingRequest)}
                     {activeTrackingRequest.is_resubmitted && (
                       <span
                         style={{
@@ -1068,37 +1088,35 @@ export default function RecipientRequestsPage() {
                     </button>
                   )}
 
-                  {/* Delete Submitted Request (Protected: only Submitted/Pending) */}
-                  {['Submitted', 'Pending'].includes(activeTrackingRequest.status) && (
-                    <button
-                      type="button"
-                      onClick={() => handleStartDelete(activeTrackingRequest)}
-                      style={{
-                        padding: '6px 13px',
-                        fontSize: '0.82rem',
-                        fontWeight: 600,
-                        borderRadius: 6,
-                        color: '#EF4444',
-                        background: 'transparent',
-                        border: '1px solid rgba(239, 68, 68, 0.35)',
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        transition: 'background 0.15s ease',
-                      }}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.background = 'rgba(239, 68, 68, 0.08)';
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.background = 'transparent';
-                      }}
-                      title="Cancel and delete request"
-                    >
-                      <IconTrash size={14} strokeWidth={2} />
-                      <span>Delete Request</span>
-                    </button>
-                  )}
+                  {/* Delete Individual Request */}
+                  <button
+                    type="button"
+                    onClick={() => handleStartDelete(activeTrackingRequest)}
+                    style={{
+                      padding: '6px 13px',
+                      fontSize: '0.82rem',
+                      fontWeight: 600,
+                      borderRadius: 6,
+                      color: '#EF4444',
+                      background: 'transparent',
+                      border: '1px solid rgba(239, 68, 68, 0.35)',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      transition: 'background 0.15s ease',
+                    }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.background = 'rgba(239, 68, 68, 0.08)';
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.background = 'transparent';
+                    }}
+                    title="Delete this request"
+                  >
+                    <IconTrash size={14} strokeWidth={2} />
+                    <span>Delete</span>
+                  </button>
 
                   {/* Clarification Response Action */}
                   {isActionRequired && (
@@ -1140,85 +1158,127 @@ export default function RecipientRequestsPage() {
                       Resubmit Request
                     </button>
                   )}
+                </div>
+              </div>
 
-                  {/* Direct PDF Download */}
-                  {(activeTrackingRequest.status === 'Delivered' || activeTrackingRequest.status === 'Approved') && activeTrackingRequest.generated_doc_id && (
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => handleDownloadDoc(activeTrackingRequest.generated_doc_id)}
-                      disabled={downloadingId === activeTrackingRequest.generated_doc_id}
+              {(() => {
+                const trackStatusInfo = resolveRecipientDeliveryStatus(activeTrackingRequest);
+                return (
+                  <>
+                    {trackStatusInfo.isDelivered && (
+                      <div
+                        style={{
+                          background: 'rgba(5, 150, 105, 0.08)',
+                          border: '1px solid rgba(5, 150, 105, 0.35)',
+                          borderRadius: 8,
+                          padding: '10px 14px',
+                          marginTop: 14,
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          fontSize: '0.84rem',
+                          color: '#065F46',
+                        }}
+                      >
+                        <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <IconCheck size={15} strokeWidth={2.5} />
+                          Successfully delivered document
+                        </strong>
+                        <span>
+                          Status: <strong>Delivered</strong> · Delivery date:{' '}
+                          <strong>{formatDateTime(trackStatusInfo.deliveredAt)}</strong>
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Metadata Grid */}
+                    <div
                       style={{
-                        padding: '6px 16px',
-                        fontSize: '0.84rem',
-                        fontWeight: 600,
-                        background: '#059669',
-                        borderColor: '#047857',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                        gap: 12,
+                        fontSize: '0.82rem',
+                        background: 'var(--bg-tertiary)',
+                        padding: '14px 18px',
+                        borderRadius: 8,
+                        marginTop: 18,
+                        border: '1px solid var(--border-color)',
                       }}
                     >
-                      {downloadingId === activeTrackingRequest.generated_doc_id ? (
-                        'Downloading…'
-                      ) : (
-                        <>
-                          <IconDownload size={14} strokeWidth={2} />
-                          <span>Download PDF</span>
-                        </>
+                      <div>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          Document Title
+                        </span>
+                        <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.88rem' }}>
+                          {activeTrackingRequest.template_name || activeTrackingRequest.document_type || 'Official Document'}
+                        </span>
+                      </div>
+                      <div>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          Document Type
+                        </span>
+                        <span style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '0.86rem' }}>
+                          {activeTrackingRequest.template_category || activeTrackingRequest.document_type || 'Official Document'}
+                        </span>
+                      </div>
+                      <div>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          Document ID
+                        </span>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#2563EB', fontSize: '0.86rem' }}>
+                          {activeTrackingRequest.doc_uuid || '—'}
+                        </span>
+                      </div>
+                      {activeTrackingRequest.verification_code && (
+                        <div>
+                          <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                            Verification Code
+                          </span>
+                          <span style={{ fontFamily: 'monospace', fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.86rem' }}>
+                            {activeTrackingRequest.verification_code}
+                          </span>
+                        </div>
                       )}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* 4-Column Metadata Grid */}
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-                  gap: 12,
-                  fontSize: '0.82rem',
-                  background: 'var(--bg-tertiary)',
-                  padding: '14px 18px',
-                  borderRadius: 8,
-                  marginTop: 18,
-                  border: '1px solid var(--border-color)',
-                }}
-              >
-                <div>
-                  <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                    Authoritative Recipient
-                  </span>
-                  <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.88rem' }}>
-                    {activeTrackingRequest.requester_name || user?.full_name || 'Authorized Recipient'}
-                  </span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                    Student / Employee ID
-                  </span>
-                  <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#2563EB', fontSize: '0.88rem' }}>
-                    {activeTrackingRequest.employee_id || '—'}
-                  </span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                    Registered Email
-                  </span>
-                  <span style={{ color: 'var(--text-primary)', fontSize: '0.86rem' }}>
-                    {activeTrackingRequest.requester_email || user?.email || '—'}
-                  </span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                    Current Workflow Status
-                  </span>
-                  <span style={{ color: 'var(--text-primary)', fontWeight: 700, fontSize: '0.86rem' }}>
-                    {activeTrackingRequest.workflow_progress?.detailed_status || activeTrackingRequest.status}
-                  </span>
-                </div>
-              </div>
+                      <div>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          Authoritative Recipient
+                        </span>
+                        <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.88rem' }}>
+                          {activeTrackingRequest.requester_name || user?.full_name || 'Authorized Recipient'}
+                        </span>
+                      </div>
+                      <div>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          Student / Employee ID
+                        </span>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#2563EB', fontSize: '0.88rem' }}>
+                          {activeTrackingRequest.employee_id || '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          Delivery Status
+                        </span>
+                        <span style={{ color: trackStatusInfo.color, fontWeight: 700, fontSize: '0.86rem' }}>
+                          {trackStatusInfo.label}
+                        </span>
+                      </div>
+                      {trackStatusInfo.isDelivered && (
+                        <div>
+                          <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                            Delivery Date
+                          </span>
+                          <span style={{ color: 'var(--text-primary)', fontWeight: 700, fontSize: '0.86rem' }}>
+                            {formatDateTime(trackStatusInfo.deliveredAt)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
 
               {/* Description */}
               <div style={{ marginTop: 14, fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
@@ -1307,24 +1367,24 @@ export default function RecipientRequestsPage() {
               >
                 <div>
                   <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                    Complete Request Workflow Stages
+                    Live Document Progress
                   </h3>
                   <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                    Real-time sequential stages with responsible parties and verification timestamps
+                    Step-by-step live status synced directly from the backend workflow
                   </span>
                 </div>
                 <span
                   style={{
                     fontSize: '0.74rem',
                     fontWeight: 700,
-                    color: '#10B981',
-                    background: 'rgba(16, 185, 129, 0.1)',
+                    color: sseConnected ? '#10B981' : '#2563EB',
+                    background: sseConnected ? 'rgba(16, 185, 129, 0.1)' : 'rgba(37, 99, 235, 0.08)',
                     padding: '3px 8px',
                     borderRadius: 12,
-                    border: '1px solid rgba(16, 185, 129, 0.3)',
+                    border: sseConnected ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(37, 99, 235, 0.25)',
                   }}
                 >
-                  ● Live Auto-Sync
+                  {sseConnected ? '● Live Real-Time Sync' : '● Auto-Sync Active'}
                 </span>
               </div>
 
@@ -1333,7 +1393,11 @@ export default function RecipientRequestsPage() {
                   Loading live workflow progress…
                 </div>
               ) : (
-                <WorkflowProgressTracker stages={modalStages} request={activeTrackingRequest} />
+                <WorkflowProgressTracker
+                  stages={modalStages}
+                  request={activeTrackingRequest}
+                  sseConnected={sseConnected}
+                />
               )}
             </div>
           </>
@@ -1708,16 +1772,16 @@ export default function RecipientRequestsPage() {
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {filteredRequests.map((r) => {
+            const statusInfo = resolveRecipientDeliveryStatus(r);
+            const isDelivered = statusInfo.isDelivered;
             const prog = r.workflow_progress || {};
             const stages = prog.stages || [
-              { id: 'submitted', label: 'Submitted', completed: true, timestamp: r.created_at },
-              { id: 'assignment', label: 'Admin Review', completed: Boolean(r.assigned_to || r.generated_doc_id), timestamp: r.assigned_at },
-              { id: 'generation', label: 'Generation', completed: Boolean(r.generated_doc_id), timestamp: r.generated_at },
-              { id: 'approval', label: 'Approval', completed: ['Approved', 'Delivered'].includes(r.status) },
-              { id: 'delivery', label: 'Delivery', completed: r.status === 'Delivered' },
+              { id: 'request_received', title: 'Request Received', percent: 20, label: 'Request submitted and received by the system', completed: Boolean(r.assigned_to || r.generated_doc_id), active: !r.assigned_to && !r.generated_doc_id, timestamp: r.created_at },
+              { id: 'document_processing', title: 'Document Processing', percent: 40, label: 'Document generation & processing', completed: Boolean(r.generated_doc_id), active: Boolean(r.assigned_to && !r.generated_doc_id), timestamp: r.generated_at },
+              { id: 'approval', title: 'Approval', percent: 60, label: 'Approver review & approval', completed: ['Approved', 'Delivered'].includes(r.status), active: Boolean(r.generated_doc_id && !['Approved', 'Delivered'].includes(r.status)) },
+              { id: 'digital_signature', title: 'Digital Signature', percent: 80, label: 'Cryptographic signature verification', completed: ['Approved', 'Delivered'].includes(r.status), active: false },
+              { id: 'delivery', title: 'Delivery', percent: 100, label: isDelivered ? 'Successfully delivered to recipient' : 'Pending Delivery', completed: isDelivered, active: r.status === 'Approved' && !isDelivered },
             ];
-            const isDelivered = r.status === 'Delivered' || Boolean(r.delivery_downloaded_at);
-            const isApproved = r.status === 'Approved' || isDelivered;
             const isUnderRevision = prog.is_under_revision;
             const isRejected = r.status === 'Rejected';
             const isActionRequired = r.status === 'Info Requested';
@@ -1763,7 +1827,7 @@ export default function RecipientRequestsPage() {
                       >
                         {r.request_number}
                       </span>
-                      {getStatusBadge(r.status)}
+                      {getStatusBadge(r)}
                       {r.is_resubmitted && (
                         <span
                           style={{
@@ -1841,37 +1905,35 @@ export default function RecipientRequestsPage() {
                       </button>
                     )}
 
-                    {/* Delete Submitted Request (Protected: only Submitted/Pending) */}
-                    {['Submitted', 'Pending'].includes(r.status) && (
-                      <button
-                        type="button"
-                        onClick={() => handleStartDelete(r)}
-                        style={{
-                          padding: '5px 11px',
-                          fontSize: '0.8rem',
-                          fontWeight: 600,
-                          borderRadius: 6,
-                          color: '#EF4444',
-                          background: 'transparent',
-                          border: '1px solid rgba(239, 68, 68, 0.35)',
-                          cursor: 'pointer',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 5,
-                          transition: 'color 0.15s ease, background 0.15s ease, border-color 0.15s ease',
-                        }}
-                        onMouseEnter={(e) => {
-                          e.currentTarget.style.background = 'rgba(239, 68, 68, 0.08)';
-                        }}
-                        onMouseLeave={(e) => {
-                          e.currentTarget.style.background = 'transparent';
-                        }}
-                        title="Cancel and delete request"
-                      >
-                        <IconTrash size={13} strokeWidth={2} />
-                        <span>Delete</span>
-                      </button>
-                    )}
+                    {/* Delete Individual Request */}
+                    <button
+                      type="button"
+                      onClick={() => handleStartDelete(r)}
+                      style={{
+                        padding: '5px 11px',
+                        fontSize: '0.8rem',
+                        fontWeight: 600,
+                        borderRadius: 6,
+                        color: '#EF4444',
+                        background: 'transparent',
+                        border: '1px solid rgba(239, 68, 68, 0.35)',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        transition: 'color 0.15s ease, background 0.15s ease, border-color 0.15s ease',
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.background = 'rgba(239, 68, 68, 0.08)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.background = 'transparent';
+                      }}
+                      title="Delete this request"
+                    >
+                      <IconTrash size={13} strokeWidth={2} />
+                      <span>Delete</span>
+                    </button>
 
                     {/* Respond to Clarification */}
                     {isActionRequired && (
@@ -1913,43 +1975,42 @@ export default function RecipientRequestsPage() {
                         Resubmit Request
                       </button>
                     )}
-
-                    {/* Direct Download PDF Button */}
-                    {(isDelivered || isApproved) && r.generated_doc_id && (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => handleDownloadDoc(r.generated_doc_id)}
-                        disabled={downloadingId === r.generated_doc_id}
-                        style={{
-                          padding: '5px 12px',
-                          fontSize: '0.8rem',
-                          fontWeight: 600,
-                          background: '#059669',
-                          borderColor: '#047857',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
-                      >
-                        {downloadingId === r.generated_doc_id ? (
-                          'Downloading…'
-                        ) : (
-                          <>
-                            <IconDownload size={13} strokeWidth={2} />
-                            <span>Download PDF</span>
-                          </>
-                        )}
-                      </button>
-                    )}
                   </div>
                 </div>
+
+                {isDelivered && (
+                  <div
+                    style={{
+                      background: 'rgba(5, 150, 105, 0.08)',
+                      border: '1px solid rgba(5, 150, 105, 0.3)',
+                      borderRadius: 6,
+                      padding: '8px 12px',
+                      marginBottom: 12,
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      fontSize: '0.82rem',
+                      color: '#065F46',
+                    }}
+                  >
+                    <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <IconCheck size={14} strokeWidth={2.5} />
+                      Successfully delivered document
+                    </strong>
+                    <span>
+                      Status: <strong>Delivered</strong> · Delivery date:{' '}
+                      <strong>{formatDateTime(statusInfo.deliveredAt)}</strong>
+                    </span>
+                  </div>
+                )}
 
                 {/* Request Metadata Grid */}
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
                     gap: 12,
                     fontSize: '0.82rem',
                     background: 'var(--bg-tertiary)',
@@ -1958,6 +2019,64 @@ export default function RecipientRequestsPage() {
                     marginBottom: 14,
                   }}
                 >
+                  <div>
+                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                      Document Title
+                    </span>
+                    <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
+                      {r.template_name || r.document_type || 'Official Document'}
+                    </span>
+                  </div>
+
+                  <div>
+                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                      Document Type
+                    </span>
+                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {r.template_category || r.document_type || 'Official Document'}
+                    </span>
+                  </div>
+
+                  <div>
+                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                      Document ID
+                    </span>
+                    <span style={{ fontWeight: 700, fontFamily: 'monospace', color: '#2563EB' }}>
+                      {r.doc_uuid || '—'}
+                    </span>
+                  </div>
+
+                  {r.verification_code && (
+                    <div>
+                      <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                        Verification Code
+                      </span>
+                      <span style={{ fontWeight: 700, fontFamily: 'monospace', color: 'var(--text-primary)' }}>
+                        {r.verification_code}
+                      </span>
+                    </div>
+                  )}
+
+                  <div>
+                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                      Delivery Status
+                    </span>
+                    <span style={{ color: statusInfo.color, fontWeight: 700 }}>
+                      {statusInfo.label}
+                    </span>
+                  </div>
+
+                  {isDelivered && (
+                    <div>
+                      <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                        Delivery Date
+                      </span>
+                      <span style={{ color: 'var(--text-primary)', fontWeight: 700 }}>
+                        {formatDateTime(statusInfo.deliveredAt)}
+                      </span>
+                    </div>
+                  )}
+
                   <div>
                     <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
                       Student/Employee ID
@@ -1973,15 +2092,6 @@ export default function RecipientRequestsPage() {
                     </span>
                     <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                       {formatDateTime(r.created_at)}
-                    </span>
-                  </div>
-
-                  <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
-                      Current Workflow Status
-                    </span>
-                    <span style={{ color: 'var(--text-primary)', fontWeight: 700 }}>
-                      {prog.detailed_status || r.status}
                     </span>
                   </div>
                 </div>
@@ -2025,9 +2135,9 @@ export default function RecipientRequestsPage() {
                   >
                     <strong>Approver Revision Notice: </strong>
                     The document is undergoing revisions requested by the approver.
-                    {prog.stages?.find((s) => s.id === 'approval')?.revision_reason && (
+                    {(r.revision_reason || prog.stages?.find((s) => s.id === 'approval_in_progress' || s.id === 'approval')?.revision_reason) && (
                       <span style={{ display: 'block', marginTop: 2 }}>
-                        Reason: {prog.stages.find((s) => s.id === 'approval').revision_reason}
+                        Reason: {r.revision_reason || prog.stages?.find((s) => s.id === 'approval_in_progress' || s.id === 'approval')?.revision_reason}
                       </span>
                     )}
                   </div>
@@ -2053,7 +2163,7 @@ export default function RecipientRequestsPage() {
                 )}
 
                 {/* ======================================================== */}
-                {/* REAL-TIME WORKFLOW PROGRESS STAGES WITH ACTUAL TIMESTAMPS */}
+                {/* DYNAMIC REAL-TIME STEP-BY-STEP PROGRESS INDICATOR        */}
                 {/* ======================================================== */}
                 {!isRejected && (
                   <div
@@ -2062,101 +2172,12 @@ export default function RecipientRequestsPage() {
                       paddingTop: 12,
                     }}
                   >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        fontSize: '0.74rem',
-                        fontWeight: 700,
-                        color: 'var(--text-secondary)',
-                        textTransform: 'uppercase',
-                        letterSpacing: '0.5px',
-                        marginBottom: 10,
-                      }}
-                    >
-                      <span>Real-Time Progress Stages</span>
-                      <span style={{ textTransform: 'none', fontWeight: 600, color: 'var(--text-muted)' }}>
-                        Live Updates Auto-synced
-                      </span>
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
-                        gap: 8,
-                      }}
-                    >
-                      {stages.map((st, idx) => {
-                        const isDone = st.completed;
-                        const isActive = st.active;
-                        const isUnderRev = st.status === 'revision';
-                        const dotColor = isUnderRev
-                          ? '#F59E0B'
-                          : isDone
-                          ? '#10B981'
-                          : isActive
-                          ? 'var(--primary)'
-                          : 'var(--border-strong)';
-                        const bgNode = isUnderRev
-                          ? 'rgba(245, 158, 11, 0.1)'
-                          : isDone
-                          ? 'rgba(16, 185, 129, 0.1)'
-                          : isActive
-                          ? 'rgba(37, 99, 235, 0.1)'
-                          : 'transparent';
-
-                        return (
-                          <div
-                            key={st.id || idx}
-                            style={{
-                              padding: '8px 10px',
-                              borderRadius: 6,
-                              background: bgNode,
-                              border: `1px solid ${isDone || isActive ? dotColor : 'var(--border-color)'}`,
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 2,
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span
-                                style={{
-                                  width: 8,
-                                  height: 8,
-                                  borderRadius: '50%',
-                                  background: dotColor,
-                                  flexShrink: 0,
-                                }}
-                              />
-                              <span
-                                style={{
-                                  fontSize: '0.78rem',
-                                  fontWeight: 700,
-                                  color: isDone || isActive ? 'var(--text-primary)' : 'var(--text-muted)',
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                }}
-                              >
-                                {st.label}
-                              </span>
-                            </div>
-
-                            <span
-                              style={{
-                                fontSize: '0.7rem',
-                                color: 'var(--text-secondary)',
-                                paddingLeft: 14,
-                              }}
-                            >
-                              {st.timestamp ? formatDateTime(st.timestamp) : isDone ? 'Done' : 'Pending'}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <WorkflowProgressTracker
+                      stages={stages}
+                      request={r}
+                      compact
+                      sseConnected={sseConnected}
+                    />
                   </div>
                 )}
               </div>

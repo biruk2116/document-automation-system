@@ -231,23 +231,25 @@ export default function ReviewDocumentPage() {
                 className="verify-card"
                 style={{ maxWidth: 600, margin: '16px auto 0', textAlign: 'center' }}
               >
-                <p style={{ fontWeight: 600, margin: 0 }}>
-                  {outcome === 'approved' ? 'Document approved.' : 'Document rejected.'}
+                <p style={{ fontWeight: 700, margin: 0, color: outcome === 'approved' ? '#16a34a' : '#dc2626' }}>
+                  {outcome === 'approved' ? '✓ Document Cryptographically Signed & Approved' : 'Document Rejected'}
                 </p>
                 <p style={{ color: '#475569', fontSize: '0.85rem', marginTop: 8 }}>
-                  This link is now spent. You can close this tab.
+                  {outcome === 'approved'
+                    ? 'An authentic X.509 digital certificate has been embedded and the PDF signed. The generator has been notified.'
+                    : 'This link is now spent. You can close this tab.'}
                 </p>
               </div>
             ) : (
               <div className="verify-card" style={{ maxWidth: 600, margin: '16px auto 0' }}>
                 <p style={{ margin: '0 0 12px', fontSize: '0.9rem', color: '#475569' }}>
-                  After reviewing the document above, approve it or reject it with a reason — right here, no sign-in needed.
+                  After reviewing the document above, cryptographically sign and approve it or reject it with a reason.
                 </p>
 
                 {!mode && (
                   <div className="template-form-actions" style={{ display: 'flex', gap: '8px', justifyContent: 'center', alignItems: 'center' }}>
                     <button type="button" onClick={() => { setMode('approve'); setFeedback(null); }} className="btn-success" style={{ margin: 0 }}>
-                      Approve
+                      Sign &amp; Approve
                     </button>
                     <button type="button" onClick={openRejectMode} className="btn-danger" style={{ margin: 0 }}>
                       Reject
@@ -258,11 +260,11 @@ export default function ReviewDocumentPage() {
                 {mode === 'approve' && (
                   <div className="form-field">
                     <p style={{ margin: '0 0 10px', fontSize: '0.85rem', color: '#475569' }}>
-                      Your identity was confirmed by the OTP you entered to open this document.
+                      Your identity was confirmed by the OTP you entered. Confirming will embed your individual X.509 digital certificate and sign the document with an authentic cryptographic digital signature.
                     </p>
                     <div className="template-form-actions" style={{ display: 'flex', gap: '8px', justifyContent: 'center', alignItems: 'center' }}>
                       <button type="button" onClick={submitApprove} disabled={submitting} className="btn-success" style={{ margin: 0 }}>
-                        {submitting ? 'Approving…' : 'Confirm Approval'}
+                        {submitting ? 'Signing…' : 'Confirm Cryptographic Signature & Approval'}
                       </button>
                       <button type="button" onClick={() => { setMode(null); setFeedback(null); }} disabled={submitting} className="btn-secondary" style={{ margin: 0 }}>
                         Cancel

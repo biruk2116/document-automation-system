@@ -2,7 +2,8 @@ const express = require('express');
 const multer = require('multer');
 const router = express.Router();
 const { downloadViaToken } = require('../controllers/deliveryController');
-const { verifyDocument } = require('../controllers/verifyController');
+const { verifyDocument, publicVerifyByCode, getPublicCaCertificate, getPublicCrl } = require('../controllers/verifyController');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const {
   viewDocumentByToken,
   verifyOtpForReviewToken,
@@ -100,8 +101,17 @@ router.post('/documents/notify-view/:token/deliver', sendDocumentViaNotifyToken)
 // Accepts { email, delivery_method } and uses the notify JWT as the credential.
 router.post('/documents/notify-view/:token/deliver-validated', deliverViaNotifyToken);
 
-// FR-033: public "Verify Document" page — no login required
-router.post('/verify', upload.single('pdf'), verifyDocument);
+// Per-IP sliding window rate limiter for unauthenticated public verification routes
+const verifyRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 60,
+  message: 'Too many document verification attempts. Please wait a minute and retry.',
+});
+
+// Single canonical public verification method: Unique Verification Code only
+router.get('/public/verify/:verificationCode', verifyRateLimiter, publicVerifyByCode);
+router.get('/public/ca-certificate', getPublicCaCertificate);
+router.get('/public/crl', getPublicCrl);
 
 // --- Secure Document Delivery & Ownership Verification module (public side) ---
 // The whole recipient-facing flow: open link -> verify OTP -> preview -> confirm/

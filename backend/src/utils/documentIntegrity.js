@@ -1,6 +1,9 @@
 const crypto = require('crypto');
 const QRCode = require('qrcode');
 
+// Unambiguous uppercase alphanumeric alphabet (omits 0/O, 1/I/L for accurate visual copying)
+const VERIFICATION_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
 /** SHA-256 hex digest of a file buffer — used for tamper-proofing (FR-016, NFR-003). */
 function sha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
@@ -14,17 +17,55 @@ function generateDocId() {
 }
 
 /**
+ * Generates a collision-resistant, non-sequential verification code for finalized documents.
+ * Format: DAS-YYYY-XXXXXXXX (8 cryptographically random unambiguous characters = ~40 bits entropy)
+ * Separate from DOC-YYYYMMDD-XXXXX and X.509 certificate serials to prevent enumeration.
+ */
+function generateVerificationCode(year = new Date().getUTCFullYear()) {
+  let token = '';
+  for (let i = 0; i < 8; i++) {
+    const idx = crypto.randomInt(0, VERIFICATION_CODE_ALPHABET.length);
+    token += VERIFICATION_CODE_ALPHABET[idx];
+  }
+  return `DAS-${year}-${token}`;
+}
+
+/**
+ * Generates a globally unique verification code checked against both generated_docs and document_versions.
+ */
+async function generateUniqueVerificationCode(queryable) {
+  const year = new Date().getUTCFullYear();
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const candidate = generateVerificationCode(year);
+    const res1 = await queryable.query(
+      'SELECT 1 FROM generated_docs WHERE verification_code = $1 LIMIT 1',
+      [candidate]
+    );
+    const rows1 = Array.isArray(res1) ? res1[0] : res1.rows;
+    if (rows1 && rows1.length > 0) continue;
+
+    const res2 = await queryable.query(
+      'SELECT 1 FROM document_versions WHERE verification_code = $1 LIMIT 1',
+      [candidate]
+    );
+    const rows2 = Array.isArray(res2) ? res2[0] : res2.rows;
+    if (rows2 && rows2.length > 0) continue;
+
+    return candidate;
+  }
+  throw new Error('Failed to generate a unique verification code after multiple attempts.');
+}
+
+/**
+ * Validates public verification code syntax cleanly before querying database.
+ */
+function isValidVerificationCodeFormat(code) {
+  if (!code || typeof code !== 'string') return false;
+  return /^DAS-\d{4}-[A-Z0-9]{6,12}$/.test(code.trim().toUpperCase());
+}
+
+/**
  * FR-016: builds the tamper-proof footer HTML containing TWO QR codes side by side.
- *
- * LEFT QR  — encodes the /verify?id=<docId> URL so anyone with a browser can paste
- *             the Doc ID and confirm the document is authentic and untampered.
- *
- * RIGHT QR — encodes the /verify-qr/<verificationId> URL (opaque, never the doc_uuid)
- *             so scanning it directly reports VALID / REVOKED / INVALID without needing
- *             to type anything.
- *
- * Both QRs are generated at PDF-creation time and baked in as inline base64 data URLs
- * so they survive the document being moved or the backend being offline later.
  */
 async function buildTamperProofFooterHtml(docId, verifyBaseUrl) {
   const docVerifyUrl = `${verifyBaseUrl}/verify?id=${encodeURIComponent(docId)}`;
@@ -50,9 +91,7 @@ async function buildTamperProofFooterHtml(docId, verifyBaseUrl) {
 
 /**
  * Secure Document Delivery module: the RIGHT-side QR code embedded in every generated
- * PDF. Encodes ONLY the opaque `verification_id` — never the doc_uuid, never the file
- * hash. Scanning it opens the public /verify-qr/:id page which reports exactly one of
- * VALID / REVOKED / INVALID.
+ * PDF. Encodes ONLY the opaque `verification_id`.
  */
 async function buildDeliveryVerificationQrHtml(verificationId, verifyBaseUrl) {
   const verifyUrl = `${verifyBaseUrl}/verify-qr/${encodeURIComponent(verificationId)}`;
@@ -74,4 +113,42 @@ async function buildDeliveryVerificationQrHtml(verificationId, verifyBaseUrl) {
   `;
 }
 
-module.exports = { sha256, generateDocId, buildTamperProofFooterHtml, buildDeliveryVerificationQrHtml };
+/**
+ * Builds the compact final PDF footer containing ONLY:
+ *  - Selectable text: "Digitally approved by [Approver Name] | Verification Code: [Code]"
+ *  - Existing DAS QR code encoding the public verification URL with the Verification Code
+ */
+async function buildApprovalFooterWithQrHtml({ approverName, verificationCode, verifyBaseUrl }) {
+  const esc = (s) =>
+    String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  const cleanBase = String(verifyBaseUrl || 'http://localhost:5173').replace(/\/+$/, '');
+  const verifyUrl = `${cleanBase}/verify/${encodeURIComponent(verificationCode)}`;
+  const qrDataUrl = await QRCode.toDataURL(verifyUrl, { margin: 2, width: 200 });
+
+  return `
+    <div class="tamper-proof-footer" style="
+      display:flex; align-items:center; justify-content:space-between;
+      gap:12px; font-size:10px; color:#1e293b;
+      margin-top:14px; border-top:1px solid #cbd5e1; padding-top:8px;">
+      <div style="flex:1; line-height:1.4; font-family:inherit;">
+        Digitally approved by <strong>${esc(approverName)}</strong> | Verification Code: <strong>${esc(verificationCode)}</strong>
+      </div>
+      <img src="${qrDataUrl}" alt="Verify Document QR" style="width:52px;height:52px;flex-shrink:0;display:block;" />
+    </div>
+  `;
+}
+
+module.exports = {
+  sha256,
+  generateDocId,
+  generateVerificationCode,
+  generateUniqueVerificationCode,
+  isValidVerificationCodeFormat,
+  buildTamperProofFooterHtml,
+  buildDeliveryVerificationQrHtml,
+  buildApprovalFooterWithQrHtml,
+};

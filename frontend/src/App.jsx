@@ -36,6 +36,7 @@ import ExternalDatabaseConnectionsPage from './pages/ExternalDatabaseConnections
 import UserManagementPage from './pages/UserManagementPage';
 import AuditLogsPage from './pages/AuditLogsPage';
 import RecipientRequestsPage from './pages/RecipientRequestsPage';
+import ApprovedDocumentViewPage from './pages/ApprovedDocumentViewPage';
 import SuperAdminRequestsPage from './pages/SuperAdminRequestsPage';
 import SuperAdminReviewPage from './pages/SuperAdminReviewPage';
 import { useAuth } from './hooks/useAuth';
@@ -69,6 +70,7 @@ export default function App() {
           <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/unauthorized" element={<Unauthorized />} />
           <Route path="/verify" element={<VerifyDocumentPage />} />
+          <Route path="/verify/:verificationCode" element={<VerifyDocumentPage />} />
           <Route path="/verify-qr/:verificationId" element={<VerifyQrPage />} />
           <Route path="/review/:token" element={<ReviewDocumentPage />} />
           <Route path="/document-view/:token" element={<GeneratorDocumentViewPage />} />
@@ -225,6 +227,14 @@ export default function App() {
               element={
                 <ProtectedRoute>
                   <RecipientRequestsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/approved-document/:token"
+              element={
+                <ProtectedRoute>
+                  <ApprovedDocumentViewPage />
                 </ProtectedRoute>
               }
             />

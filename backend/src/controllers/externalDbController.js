@@ -1,6 +1,14 @@
 const { pool } = require('../config/db');
 const { encryptSecret, decryptSecret } = require('../utils/encryption');
-const { normalizeConfig, testConnection, listTables, listFields, fetchRecords } = require('../utils/externalDbClients');
+const {
+  normalizeConfig,
+  testConnection,
+  listTables,
+  listFields,
+  fetchRecords,
+  listSchemaOverview,
+  discoverRelationships,
+} = require('../utils/externalDbClients');
 require('dotenv').config();
 
 /** Loads one saved connection row and decrypts its password into the shape externalDbClients expects. */
@@ -187,6 +195,47 @@ async function listExternalRecords(req, res) {
   }
 }
 
+/**
+ * GET /api/external-db/:id/schema-overview
+ * Automatically discovers and returns multiple available tables and their columns
+ * in a single external database connection.
+ */
+async function getExternalSchemaOverview(req, res) {
+  try {
+    const config = await loadConnectionConfig(req.params.id);
+    if (!config) return res.status(404).json({ success: false, message: 'Connection not found.' });
+    const overview = await listSchemaOverview(config);
+    return res.status(200).json({
+      success: true,
+      message: 'Schema overview fetched.',
+      data: overview,
+    });
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message || 'Failed to fetch schema overview.' });
+  }
+}
+
+/**
+ * GET /api/external-db/:id/relationships?primaryTable=...
+ * Returns discovered primary key / foreign key relationships between tables
+ * for cross-table document mapping.
+ */
+async function getExternalRelationships(req, res) {
+  try {
+    const config = await loadConnectionConfig(req.params.id);
+    if (!config) return res.status(404).json({ success: false, message: 'Connection not found.' });
+    const primaryTable = req.query.primaryTable || req.query.table || '';
+    const relationships = await discoverRelationships(config, primaryTable);
+    return res.status(200).json({
+      success: true,
+      message: 'Relationships discovered.',
+      data: relationships,
+    });
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message || 'Failed to discover relationships.' });
+  }
+}
+
 module.exports = {
   testExternalConnection,
   createExternalConnection,
@@ -195,5 +244,7 @@ module.exports = {
   listExternalTables,
   listExternalTableFields,
   listExternalRecords,
+  getExternalSchemaOverview,
+  getExternalRelationships,
   loadConnectionConfig,
 };

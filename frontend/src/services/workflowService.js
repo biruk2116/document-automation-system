@@ -9,6 +9,8 @@ export const signatureService = {
   listPending: () => api.get('/signatures/pending'),
   resendOtp: (id) => api.post(`/signatures/${id}/resend-otp`),
   approve: (id, otpCode) => api.post(`/signatures/${id}/approve`, { otp_code: otpCode }),
+  getDocumentSignatureDetails: (docId) => api.get(`/signatures/document/${docId}/details`),
+  verifyDocumentSignature: (docId) => api.post(`/signatures/document/${docId}/verify`),
   /**
    * Who a rejection can be sent to: the document's generator plus up to 2 Admins,
    * or just the one Admin if they generated it themselves — shown as a checklist

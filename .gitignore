@@ -23,6 +23,12 @@ backend/.env
 backend/.env.*
 !backend/.env.example
 
+# Cryptographic key material & certificates
+*.p12
+*.pfx
+*.key
+*.pem
+
 
 # ============================================
 # Build output

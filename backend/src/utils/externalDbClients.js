@@ -621,6 +621,544 @@ async function findSqliteRecordByEmail(config, table, emailColumn, email) {
   }
 }
 
+// ============================================================================
+// MULTI-TABLE MAPPING, SCHEMA DISCOVERY & CROSS-TABLE QUERY ENGINE
+// ============================================================================
+
+function sanitizeIdentifier(name) {
+  if (typeof name !== 'string') return '';
+  return name.replace(/[^a-zA-Z0-9_]/g, '');
+}
+
+function quoteDbIdentifier(dbType, name) {
+  const clean = sanitizeIdentifier(name);
+  if (!clean) throw new Error('Invalid SQL identifier.');
+  if (dbType === 'mysql') return `\`${clean}\``;
+  return `"${clean}"`;
+}
+
+function parseJsonField(val) {
+  if (typeof val === 'string' && (val.startsWith('{') || val.startsWith('['))) {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function normalizeRecordJson(record) {
+  if (!record || typeof record !== 'object') return record;
+  const out = Array.isArray(record) ? [...record] : { ...record };
+  for (const [k, v] of Object.entries(out)) {
+    out[k] = parseJsonField(v);
+  }
+  return out;
+}
+
+/**
+ * Builds inferred relationships between tables based on naming conventions:
+ * 1. Primary table has `[other_table_singular]_id` -> 1:1 / N:1 to other_table.id
+ * 2. Other table has `[primary_table_singular]_id` -> 1:N from primary_table to other_table
+ */
+function inferConventionRelationships(primaryTable, allColumnsByTable) {
+  const relationships = [];
+  if (!primaryTable || !allColumnsByTable[primaryTable]) return relationships;
+
+  const primarySingular = primaryTable.replace(/s$/, '').toLowerCase();
+  const primaryCols = allColumnsByTable[primaryTable].map((c) => (c.name || c.field_name || c).toLowerCase());
+
+  for (const [tableName, colDefs] of Object.entries(allColumnsByTable)) {
+    if (tableName === primaryTable) continue;
+    const tableSingular = tableName.replace(/s$/, '').toLowerCase();
+    const cols = colDefs.map((c) => (c.name || c.field_name || c).toLowerCase());
+
+    // Outgoing 1:1 (Primary -> Foreign Table)
+    // e.g. students.department_id -> departments.id or departments.department_id
+    const candidateOutgoing = [`${tableSingular}_id`, `${tableName}_id`];
+    const matchOut = primaryCols.find((pc) => candidateOutgoing.includes(pc));
+    if (matchOut) {
+      const targetCol = cols.find((c) => c === 'id' || c === `${tableSingular}_id` || c === matchOut) || 'id';
+      relationships.push({
+        table: tableName,
+        relationship: 'one_to_one',
+        from_column: matchOut,
+        to_column: targetCol,
+        confidence: 'convention',
+        label: `${primaryTable}.${matchOut} = ${tableName}.${targetCol} (1:1)`,
+      });
+      continue;
+    }
+
+    // Incoming 1:N (Foreign Table -> Primary)
+    // e.g. enrollments.student_id -> students.student_id or students.id
+    const candidateIncoming = [`${primarySingular}_id`, `${primaryTable}_id`];
+    const matchIn = cols.find((c) => candidateIncoming.includes(c));
+    if (matchIn) {
+      const primaryTarget = primaryCols.find((c) => c === `${primarySingular}_id` || c === 'id' || c === matchIn) || 'id';
+      relationships.push({
+        table: tableName,
+        relationship: 'one_to_many',
+        from_column: primaryTarget,
+        to_column: matchIn,
+        confidence: 'convention',
+        label: `${primaryTable}.${primaryTarget} = ${tableName}.${matchIn} (1:N)`,
+      });
+    }
+  }
+
+  return relationships;
+}
+
+/**
+ * Discovers foreign key relationships and schema overview for an external database.
+ */
+async function discoverRelationships(config, primaryTable) {
+  assertNoConflictWithInternalDb(config);
+  if (config.dbType === 'mongodb') return discoverMongoRelationships(config, primaryTable);
+  if (config.dbType === 'postgresql') return discoverPostgresRelationships(config, primaryTable);
+  if (config.dbType === 'mysql') return discoverMysqlRelationships(config, primaryTable);
+  return discoverSqliteRelationships(config, primaryTable);
+}
+
+async function discoverPostgresRelationships(config, primaryTable) {
+  const { Client } = require('pg');
+  const client = new Client({
+    host: config.host, port: config.port || 5432, user: config.username,
+    password: config.password || '', database: config.database,
+    ssl: config.ssl ? { rejectUnauthorized: false } : false, connectionTimeoutMillis: 5000,
+  });
+  try {
+    await client.connect();
+    // 1. Foreign key constraints
+    const { rows: fkRows } = await client.query(
+      `SELECT
+        tc.table_name AS from_table,
+        kcu.column_name AS from_column,
+        ccu.table_name AS to_table,
+        ccu.column_name AS to_column,
+        tc.constraint_name
+       FROM information_schema.table_constraints AS tc
+       JOIN information_schema.key_column_usage AS kcu
+         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+       JOIN information_schema.constraint_column_usage AS ccu
+         ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+       WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public'`
+    );
+
+    // 2. Fetch all table columns
+    const { rows: colRows } = await client.query(
+      `SELECT table_name, column_name, data_type
+       FROM information_schema.columns
+       WHERE table_schema = 'public'
+       ORDER BY table_name, ordinal_position`
+    );
+
+    const colsByTable = {};
+    for (const r of colRows) {
+      if (!colsByTable[r.table_name]) colsByTable[r.table_name] = [];
+      colsByTable[r.table_name].push({ name: r.column_name, data_type: r.data_type });
+    }
+
+    const explicitRels = [];
+    if (primaryTable) {
+      for (const fk of fkRows) {
+        if (fk.from_table === primaryTable) {
+          explicitRels.push({
+            table: fk.to_table,
+            relationship: 'one_to_one',
+            from_column: fk.from_column,
+            to_column: fk.to_column,
+            confidence: 'constraint',
+            label: `${primaryTable}.${fk.from_column} = ${fk.to_table}.${fk.to_column} (1:1 constraint)`,
+          });
+        } else if (fk.to_table === primaryTable) {
+          explicitRels.push({
+            table: fk.from_table,
+            relationship: 'one_to_many',
+            from_column: fk.to_column,
+            to_column: fk.from_column,
+            confidence: 'constraint',
+            label: `${primaryTable}.${fk.to_column} = ${fk.from_table}.${fk.from_column} (1:N constraint)`,
+          });
+        }
+      }
+    }
+
+    const conventionRels = inferConventionRelationships(primaryTable, colsByTable);
+    const seen = new Set(explicitRels.map((r) => `${r.table}:${r.from_column}:${r.to_column}`));
+    const combined = [...explicitRels];
+    for (const cr of conventionRels) {
+      if (!seen.has(`${cr.table}:${cr.from_column}:${cr.to_column}`)) {
+        combined.push(cr);
+      }
+    }
+
+    return combined;
+  } finally {
+    await client.end();
+  }
+}
+
+async function discoverMysqlRelationships(config, primaryTable) {
+  const mysql = require('mysql2/promise');
+  const conn = await mysql.createConnection({
+    host: config.host, port: config.port || 3306, user: config.username,
+    password: config.password || '', database: config.database,
+    ssl: config.ssl ? {} : undefined, connectTimeout: 5000,
+  });
+  try {
+    const [fkRows] = await conn.query(
+      `SELECT 
+        TABLE_NAME as from_table,
+        COLUMN_NAME as from_column,
+        REFERENCED_TABLE_NAME as to_table,
+        REFERENCED_COLUMN_NAME as to_column,
+        CONSTRAINT_NAME as constraint_name
+       FROM information_schema.KEY_COLUMN_USAGE
+       WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL`,
+      [config.database]
+    );
+
+    const [colRows] = await conn.query(
+      `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = ?
+       ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+      [config.database]
+    );
+
+    const colsByTable = {};
+    for (const r of colRows) {
+      const t = r.TABLE_NAME || r.table_name;
+      const c = r.COLUMN_NAME || r.column_name;
+      const dt = r.DATA_TYPE || r.data_type;
+      if (!colsByTable[t]) colsByTable[t] = [];
+      colsByTable[t].push({ name: c, data_type: dt });
+    }
+
+    const explicitRels = [];
+    if (primaryTable) {
+      for (const fk of fkRows) {
+        const ft = fk.from_table || fk.FROM_TABLE;
+        const fc = fk.from_column || fk.FROM_COLUMN;
+        const tt = fk.to_table || fk.TO_TABLE;
+        const tc = fk.to_column || fk.TO_COLUMN;
+        if (ft === primaryTable) {
+          explicitRels.push({
+            table: tt,
+            relationship: 'one_to_one',
+            from_column: fc,
+            to_column: tc,
+            confidence: 'constraint',
+            label: `${primaryTable}.${fc} = ${tt}.${tc} (1:1 constraint)`,
+          });
+        } else if (tt === primaryTable) {
+          explicitRels.push({
+            table: ft,
+            relationship: 'one_to_many',
+            from_column: tc,
+            to_column: fc,
+            confidence: 'constraint',
+            label: `${primaryTable}.${tc} = ${ft}.${fc} (1:N constraint)`,
+          });
+        }
+      }
+    }
+
+    const conventionRels = inferConventionRelationships(primaryTable, colsByTable);
+    const seen = new Set(explicitRels.map((r) => `${r.table}:${r.from_column}:${r.to_column}`));
+    const combined = [...explicitRels];
+    for (const cr of conventionRels) {
+      if (!seen.has(`${cr.table}:${cr.from_column}:${cr.to_column}`)) {
+        combined.push(cr);
+      }
+    }
+
+    return combined;
+  } finally {
+    await conn.end();
+  }
+}
+
+async function discoverSqliteRelationships(config, primaryTable) {
+  const Database = require('better-sqlite3');
+  const db = new Database(config.filePath, { readonly: true, fileMustExist: true });
+  try {
+    const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all();
+    const colsByTable = {};
+    const explicitRels = [];
+
+    for (const t of tableRows) {
+      const cols = db.prepare(`PRAGMA table_info(${quoteSqliteIdentifier(t.name)})`).all();
+      colsByTable[t.name] = cols.map((c) => ({ name: c.name, data_type: c.type }));
+
+      const fks = db.prepare(`PRAGMA foreign_key_list(${quoteSqliteIdentifier(t.name)})`).all();
+      for (const fk of fks) {
+        if (primaryTable && t.name === primaryTable) {
+          explicitRels.push({
+            table: fk.table,
+            relationship: 'one_to_one',
+            from_column: fk.from,
+            to_column: fk.to,
+            confidence: 'constraint',
+            label: `${primaryTable}.${fk.from} = ${fk.table}.${fk.to} (1:1 constraint)`,
+          });
+        } else if (primaryTable && fk.table === primaryTable) {
+          explicitRels.push({
+            table: t.name,
+            relationship: 'one_to_many',
+            from_column: fk.to,
+            to_column: fk.from,
+            confidence: 'constraint',
+            label: `${primaryTable}.${fk.to} = ${t.name}.${fk.from} (1:N constraint)`,
+          });
+        }
+      }
+    }
+
+    const conventionRels = inferConventionRelationships(primaryTable, colsByTable);
+    const seen = new Set(explicitRels.map((r) => `${r.table}:${r.from_column}:${r.to_column}`));
+    const combined = [...explicitRels];
+    for (const cr of conventionRels) {
+      if (!seen.has(`${cr.table}:${cr.from_column}:${cr.to_column}`)) {
+        combined.push(cr);
+      }
+    }
+
+    return combined;
+  } finally {
+    db.close();
+  }
+}
+
+async function discoverMongoRelationships(config, primaryTable) {
+  const tables = await listMongoCollections(config);
+  const colsByTable = {};
+  for (const t of tables) {
+    const flds = await listMongoFields(config, t);
+    colsByTable[t] = flds.map((f) => ({ name: f.field_name, data_type: f.data_type }));
+  }
+  return inferConventionRelationships(primaryTable, colsByTable);
+}
+
+/**
+ * Returns a comprehensive schema overview: all tables, their columns, and foreign keys.
+ */
+async function listSchemaOverview(config) {
+  assertNoConflictWithInternalDb(config);
+  const tables = await listTables(config);
+  const tableDetails = [];
+
+  for (const table of tables) {
+    try {
+      const fields = await listFields(config, table);
+      tableDetails.push({
+        name: table,
+        columns: fields.map((f) => ({
+          name: f.field_name,
+          data_type: f.data_type,
+          is_primary: /id$/i.test(f.field_name) || f.field_name === 'id',
+        })),
+      });
+    } catch {
+      tableDetails.push({ name: table, columns: [] });
+    }
+  }
+
+  return { tables: tableDetails };
+}
+
+/**
+ * Fetches related rows from a joined table using secure, parameterized queries.
+ */
+async function fetchRelatedRows(config, table, column, value, isOneToOne = false) {
+  assertNoConflictWithInternalDb(config);
+  const cleanTable = sanitizeIdentifier(table);
+  const cleanCol = sanitizeIdentifier(column);
+  if (!cleanTable || !cleanCol) return [];
+
+  if (config.dbType === 'mongodb') {
+    const { MongoClient, ObjectId } = require('mongodb');
+    const client = new MongoClient(buildMongoUri(config), { serverSelectionTimeoutMS: 5000 });
+    try {
+      await client.connect();
+      const col = client.db(config.database).collection(cleanTable);
+      const query = { [cleanCol]: value };
+      if (cleanCol === '_id' && ObjectId.isValid(value)) {
+        query[cleanCol] = new ObjectId(value);
+      }
+      if (isOneToOne) {
+        const doc = await col.findOne(query);
+        return doc ? [doc] : [];
+      }
+      return await col.find(query).limit(200).toArray();
+    } finally {
+      await client.close();
+    }
+  }
+
+  if (config.dbType === 'postgresql') {
+    const { Client } = require('pg');
+    const client = new Client({
+      host: config.host, port: config.port || 5432, user: config.username,
+      password: config.password || '', database: config.database,
+      ssl: config.ssl ? { rejectUnauthorized: false } : false, connectionTimeoutMillis: 5000,
+    });
+    try {
+      await client.connect();
+      const sql = `SELECT * FROM "${cleanTable}" WHERE "${cleanCol}"::text = $1::text ${isOneToOne ? 'LIMIT 1' : 'LIMIT 200'}`;
+      const { rows } = await client.query(sql, [String(value)]);
+      return rows;
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (config.dbType === 'mysql') {
+    const mysql = require('mysql2/promise');
+    const conn = await mysql.createConnection({
+      host: config.host, port: config.port || 3306, user: config.username,
+      password: config.password || '', database: config.database,
+      ssl: config.ssl ? {} : undefined, connectTimeout: 5000,
+    });
+    try {
+      const sql = `SELECT * FROM \`${cleanTable}\` WHERE CAST(\`${cleanCol}\` AS CHAR) = ? ${isOneToOne ? 'LIMIT 1' : 'LIMIT 200'}`;
+      const [rows] = await conn.query(sql, [String(value)]);
+      return rows;
+    } finally {
+      await conn.end();
+    }
+  }
+
+  // SQLite
+  const Database = require('better-sqlite3');
+  const db = new Database(config.filePath, { readonly: true, fileMustExist: true });
+  try {
+    const sql = `SELECT * FROM ${quoteSqliteIdentifier(cleanTable)} WHERE CAST(${quoteSqliteIdentifier(cleanCol)} AS TEXT) = ? ${isOneToOne ? 'LIMIT 1' : 'LIMIT 200'}`;
+    if (isOneToOne) {
+      const row = db.prepare(sql).get(String(value));
+      return row ? [row] : [];
+    }
+    return db.prepare(sql).all(String(value));
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Cross-Table Data Retrieval Engine:
+ * Fetches primary record + queries all joined tables according to configured relationships,
+ * preventing Cartesian products, duplicate records, and row mismatches.
+ */
+async function fetchCrossTableRecord(config, dataSourceConfig, recordId) {
+  assertNoConflictWithInternalDb(config);
+  const primaryTable = sanitizeIdentifier(dataSourceConfig.primary_table || dataSourceConfig.table);
+  if (!primaryTable) {
+    throw new Error('No primary table specified in multi-table configuration.');
+  }
+
+  // 1. Fetch Primary Record
+  const rawPrimary = await fetchRecordById(config, primaryTable, recordId);
+  if (!rawPrimary) return null;
+  const primaryRecord = normalizeRecordJson(rawPrimary);
+
+  // 2. Initialize composite object with primary data & namespaces
+  const composite = { ...primaryRecord };
+  const primarySingular = primaryTable.replace(/s$/, '');
+  composite[primaryTable] = primaryRecord;
+  composite[primarySingular] = primaryRecord;
+
+  const joinedTables = Array.isArray(dataSourceConfig.joined_tables) ? dataSourceConfig.joined_tables : [];
+
+  // 3. Retrieve each joined table safely using its configured relationship
+  for (const joinDef of joinedTables) {
+    const joinTable = sanitizeIdentifier(joinDef.table);
+    if (!joinTable) continue;
+
+    const relationship = joinDef.relationship || 'one_to_one';
+    const isOneToOne = relationship === 'one_to_one' || relationship === 'many_to_one';
+    const fromCol = sanitizeIdentifier(joinDef.from_column || '');
+    const toCol = sanitizeIdentifier(joinDef.to_column || '');
+
+    // Resolve linking value from primary record
+    let linkingVal = undefined;
+    if (fromCol) {
+      // Direct or case-insensitive match
+      const key = Object.keys(primaryRecord).find((k) => k.toLowerCase() === fromCol.toLowerCase()) || fromCol;
+      linkingVal = primaryRecord[key];
+    } else {
+      // Fallback heuristics: [joinTableSingular]_id or id
+      const joinSingular = joinTable.replace(/s$/, '');
+      const candidateKeys = [`${joinSingular}_id`, `${joinTable}_id`, 'id'];
+      for (const cand of candidateKeys) {
+        if (primaryRecord[cand] !== undefined) {
+          linkingVal = primaryRecord[cand];
+          break;
+        }
+      }
+    }
+
+    if (linkingVal === undefined || linkingVal === null || linkingVal === '') {
+      if (isOneToOne) {
+        composite[joinTable] = null;
+        composite[joinTable.replace(/s$/, '')] = null;
+      } else {
+        composite[joinTable] = [];
+        composite[joinTable.replace(/s$/, '')] = [];
+      }
+      continue;
+    }
+
+    // Determine target column in joined table if not explicitly provided
+    let targetCol = toCol;
+    if (!targetCol) {
+      targetCol = isOneToOne ? 'id' : `${primarySingular}_id`;
+    }
+
+    try {
+      const rows = await fetchRelatedRows(config, joinTable, targetCol, linkingVal, isOneToOne);
+      const normalizedRows = (rows || []).map(normalizeRecordJson);
+
+      const tableSingular = joinTable.replace(/s$/, '');
+
+      if (isOneToOne) {
+        const childRow = normalizedRows[0] || null;
+        composite[joinTable] = childRow;
+        composite[tableSingular] = childRow;
+
+        if (childRow) {
+          // Merge top-level fields: dotted access + direct if no conflict
+          for (const [colName, colVal] of Object.entries(childRow)) {
+            composite[`${joinTable}.${colName}`] = colVal;
+            composite[`${tableSingular}.${colName}`] = colVal;
+            if (composite[colName] === undefined) {
+              composite[colName] = colVal;
+            }
+          }
+        }
+      } else {
+        // One-to-Many: store clean array of records for {{#each}} looping
+        composite[joinTable] = normalizedRows;
+        composite[tableSingular] = normalizedRows;
+        composite[`${joinTable}`] = normalizedRows;
+      }
+    } catch (joinErr) {
+      console.warn(`[externalDb] Error fetching joined table ${joinTable}:`, joinErr.message);
+      if (isOneToOne) {
+        composite[joinTable] = null;
+        composite[joinTable.replace(/s$/, '')] = null;
+      } else {
+        composite[joinTable] = [];
+        composite[joinTable.replace(/s$/, '')] = [];
+      }
+    }
+  }
+
+  return composite;
+}
+
 module.exports = {
   SUPPORTED_TYPES,
   normalizeConfig,
@@ -631,4 +1169,8 @@ module.exports = {
   fetchRecordById,
   fetchRecords,
   findRecordByEmail,
+  listSchemaOverview,
+  discoverRelationships,
+  fetchRelatedRows,
+  fetchCrossTableRecord,
 };

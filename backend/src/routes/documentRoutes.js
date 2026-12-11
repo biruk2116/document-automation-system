@@ -14,6 +14,8 @@ const {
   listRejectedDocuments,
   getRejectionContext,
   correctAndResubmitDocument,
+  getApprovedDocMetaByToken,
+  streamApprovedDocPdfByToken,
 } = require('../controllers/documentController');
 
 // RBAC matrix: "Generate a PDF (Single/Bulk)" — super_admin, system_admin, generator, approver
@@ -28,6 +30,8 @@ router.post('/validate-bulk', requireAuth, canGenerate, validateBulkGeneration);
 router.post('/generate', requireAuth, canGenerate, generateDocument);
 router.post('/generate/bulk', requireAuth, canGenerate, generateBulkDocuments);
 router.get('/bulk-status/:jobId', requireAuth, canGenerate, getBulkStatus);
+router.get('/approved-view/:token', requireAuth, getApprovedDocMetaByToken);
+router.get('/approved-view/:token/pdf', requireAuth, streamApprovedDocPdfByToken);
 router.get('/:id/download', requireAuth, downloadDocument); // role checked inside controller (all roles except approver)
 // Ownership/admin check happens inside the controller (owner-or-admin), same pattern
 // as downloadDocument's role check above — canGenerate here is just "must be a role

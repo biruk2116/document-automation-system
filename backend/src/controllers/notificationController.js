@@ -1,6 +1,7 @@
 const fs = require('fs');
 const jwt = require('jsonwebtoken');
 const { pool } = require('../config/db');
+const { subscribeUserStream } = require('../utils/realtimeEvents');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'insecure_dev_fallback_secret';
 
@@ -244,20 +245,25 @@ async function getNotifications(req, res) {
       let notifyToken = null;
       let targetUrl = null;
 
+      const isAdminOrGen = ['super_admin', 'system_admin', 'generator'].includes(req.user.role);
+      const isRecip = ['recipient', 'user'].includes(req.user.role);
+
       if (n.notification_type === 'your_document_rejected') {
         if (req.user.role === 'super_admin' || req.user.role === 'system_admin') {
           targetUrl = `/templates/correct/${encodeURIComponent(n.doc_id)}`;
-        } else if (n.doc_id) {
+        } else if (n.doc_id && isAdminOrGen) {
           targetUrl = `/document-tracking?doc=${encodeURIComponent(n.doc_id)}&action=view_rejection`;
         }
       } else if (n.notification_type === 'your_document_approved') {
-        if (n.doc_id) {
+        if (n.doc_id && (isAdminOrGen || req.user.role === 'approver')) {
           notifyToken = jwt.sign(
             { docId: n.doc_id, purpose: 'doc_notify_view', inApp: true },
             JWT_SECRET,
             { expiresIn: '72h' }
           );
           targetUrl = `/document-view/${encodeURIComponent(notifyToken)}`;
+        } else if (isRecip) {
+          targetUrl = '/my-requests';
         }
       } else if (n.notification_type === 'awaiting_your_signature') {
         const reqId = n.signature_request_id || n.id;
@@ -287,15 +293,18 @@ async function getNotifications(req, res) {
         } catch {}
         if (delToken) {
           targetUrl = `/deliver/${encodeURIComponent(delToken)}`;
+        } else if (isRecip) {
+          targetUrl = '/my-requests';
         } else if (n.doc_id) {
           targetUrl = `/document-tracking?doc=${encodeURIComponent(n.doc_id)}`;
         }
-      } else if (n.doc_id) {
+      } else if (n.doc_id && (isAdminOrGen || req.user.role === 'approver')) {
         targetUrl = `/document-tracking?doc=${encodeURIComponent(n.doc_id)}`;
       }
 
       return {
         ...n,
+        notification_key: `${n.notification_type}-${n.id}`,
         notify_token: notifyToken,
         target_url: targetUrl,
         is_read: readKeys.has(`${n.notification_type}-${n.id}`),
@@ -340,10 +349,26 @@ async function getNotifications(req, res) {
           !dismissedKeys.has(`notification-${row.id}`) &&
           !dismissedKeys.has(String(row.id))
         ))
-        .map((row) => ({
-          ...row,
-          is_read: Boolean(row.is_read),
-        }));
+        .map((row) => {
+          const isAdminOrGen = ['super_admin', 'system_admin', 'generator'].includes(req.user.role);
+          const isRecip = ['recipient', 'user'].includes(req.user.role);
+          let resolvedLink = row.target_url || null;
+          if (row.request_id) {
+            if (isAdminOrGen) resolvedLink = `/admin/document-requests/${row.request_id}`;
+            else if (isRecip) resolvedLink = `/my-requests/${row.request_id}`;
+          } else if (resolvedLink && resolvedLink.includes('/admin/document-requests?request=')) {
+            const reqIdPart = resolvedLink.split('?request=')[1]?.split('&')[0];
+            if (reqIdPart) {
+              resolvedLink = isRecip ? `/my-requests/${reqIdPart}` : `/admin/document-requests/${reqIdPart}`;
+            }
+          }
+          return {
+            ...row,
+            notification_key: `request_alert-${row.id}`,
+            target_url: resolvedLink,
+            is_read: Boolean(row.is_read) || readKeys.has(`request_alert-${row.id}`) || readKeys.has(`notification-${row.id}`),
+          };
+        });
     } catch (notifErr) {
       console.warn('[notifications] direct notifications table fetch fallback:', notifErr.message);
     }
@@ -413,10 +438,12 @@ async function markNotificationRead(req, res) {
   const { type, id } = req.params;
   const targetId = id || type;
   const numId = parseInt(targetId, 10);
-  const notificationKey = type && id ? `${type}-${id}` : `notification-${targetId}`;
+  const hasExplicitType = Boolean(type && id);
+  const notificationKey = hasExplicitType ? `${type}-${id}` : `notification-${targetId}`;
 
   try {
-    if (!isNaN(numId)) {
+    // Only update direct `notifications` rows when targeting a direct request_alert or un-typed ID
+    if (!isNaN(numId) && (!hasExplicitType || type === 'request_alert' || type === 'notification')) {
       await pool.query(
         'UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2',
         [numId, req.user.id]
@@ -427,8 +454,8 @@ async function markNotificationRead(req, res) {
       'INSERT INTO notification_reads (user_id, notification_key) VALUES ($1, $2) ON CONFLICT (user_id, notification_key) DO NOTHING',
       [req.user.id, notificationKey]
     ).catch(() => {});
-    
-    return res.status(200).json({ success: true, message: 'Notification marked as read.' });
+
+    return res.status(200).json({ success: true, message: 'Notification marked as read.', notificationKey });
   } catch (err) {
     console.error('[notifications] markRead error:', err);
     return res.status(500).json({ success: false, message: 'Failed to mark notification as read.' });
@@ -437,11 +464,20 @@ async function markNotificationRead(req, res) {
 
 /**
  * POST /api/notifications/mark-all-read
- * Marks all notifications for this user as read.
+ * Marks all direct and derived notifications for this user as read persistently.
  */
 async function markAllNotificationsRead(req, res) {
   try {
     await pool.query('UPDATE notifications SET is_read = TRUE WHERE user_id = $1', [req.user.id]);
+    const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];
+    for (const k of keys) {
+      if (typeof k === 'string' && k.trim()) {
+        await pool.query(
+          'INSERT INTO notification_reads (user_id, notification_key) VALUES ($1, $2) ON CONFLICT (user_id, notification_key) DO NOTHING',
+          [req.user.id, k.trim().slice(0, 80)]
+        ).catch(() => {});
+      }
+    }
     return res.status(200).json({ success: true, message: 'All notifications marked as read.' });
   } catch (err) {
     console.error('[notifications] markAllRead error:', err);
@@ -449,9 +485,23 @@ async function markAllNotificationsRead(req, res) {
   }
 }
 
+/**
+ * GET /api/notifications/stream
+ * Authenticated SSE stream pushing notification refresh events for req.user.id.
+ */
+function streamNotifications(req, res) {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  subscribeUserStream(req.user.id, res);
+}
+
 module.exports = {
   getNotifications,
   markNotificationRead,
   markAllNotificationsRead,
   dismissNotification,
+  streamNotifications,
 };

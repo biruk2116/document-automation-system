@@ -4,8 +4,8 @@ const jwt = require('jsonwebtoken');
 const { pool } = require('../config/db');
 const { fetchRecordById: fetchInternalRecordById } = require('./dataSourceController');
 const { loadConnectionConfig } = require('./externalDbController');
-const { fetchRecordById: fetchExternalRecordById } = require('../utils/externalDbClients');
-const { renderTemplate, withAutoDates } = require('../utils/templateRenderer');
+const { fetchRecordById: fetchExternalRecordById, fetchCrossTableRecord } = require('../utils/externalDbClients');
+const { renderTemplate, withAutoDates, getByPath } = require('../utils/templateRenderer');
 const { 
   assembleDocumentHtml, 
   resolveWatermarkForStatus, 
@@ -90,7 +90,7 @@ async function regenerateDocument(doc) {
     if (sigRows.length > 0) {
       approverName = sigRows[0].approver_name;
       approverTs = sigRows[0].signature_timestamp ? new Date(sigRows[0].signature_timestamp).toISOString() : new Date().toISOString();
-      const sigText = `Digitally Approved by ${approverName} on ${approverTs}`;
+      const sigText = `Cryptographically Certified & Approved by ${approverName} on ${approverTs}`;
       signatureHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>${sigText}</em></p>`;
     } else {
       const [srRows] = await pool.query(
@@ -104,7 +104,7 @@ async function regenerateDocument(doc) {
       if (srRows.length > 0) {
         approverName = srRows[0].approver_name;
         approverTs = srRows[0].approved_at ? new Date(srRows[0].approved_at).toISOString() : new Date().toISOString();
-        const sigText = `Digitally Approved by ${approverName} on ${approverTs}`;
+        const sigText = `Cryptographically Certified & Approved by ${approverName} on ${approverTs}`;
         signatureHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>${sigText}</em></p>`;
       }
     }
@@ -211,12 +211,102 @@ async function loadTemplate(templateId) {
  * an external connection) failed with "Invalid data source table" even though the
  * connection and table were both valid.
  */
+/**
+ * Fetches data across multiple internal tables using configured relationships.
+ */
+async function fetchInternalCrossTableRecord(dataSourceConfig, recordId) {
+  const primaryTable = (dataSourceConfig.primary_table || dataSourceConfig.table || '').replace(/[^a-zA-Z0-9_]/g, '');
+  if (!primaryTable) return null;
+
+  const rawPrimary = await fetchInternalRecordById(primaryTable, recordId);
+  if (!rawPrimary) return null;
+  const primaryRecord = parseJsonLikeFields(rawPrimary);
+
+  const composite = { ...primaryRecord };
+  const primarySingular = primaryTable.replace(/s$/, '');
+  composite[primaryTable] = primaryRecord;
+  composite[primarySingular] = primaryRecord;
+
+  const joinedTables = Array.isArray(dataSourceConfig.joined_tables) ? dataSourceConfig.joined_tables : [];
+  for (const joinDef of joinedTables) {
+    const joinTable = (joinDef.table || '').replace(/[^a-zA-Z0-9_]/g, '');
+    if (!joinTable) continue;
+
+    const relationship = joinDef.relationship || 'one_to_one';
+    const isOneToOne = relationship === 'one_to_one' || relationship === 'many_to_one';
+    const fromCol = (joinDef.from_column || '').replace(/[^a-zA-Z0-9_]/g, '');
+    const toCol = (joinDef.to_column || (isOneToOne ? 'id' : `${primarySingular}_id`)).replace(/[^a-zA-Z0-9_]/g, '');
+
+    let linkingVal = fromCol ? primaryRecord[fromCol] : undefined;
+    if (linkingVal === undefined) {
+      const joinSingular = joinTable.replace(/s$/, '');
+      const candidates = [`${joinSingular}_id`, `${joinTable}_id`, 'id'];
+      for (const cand of candidates) {
+        if (primaryRecord[cand] !== undefined) {
+          linkingVal = primaryRecord[cand];
+          break;
+        }
+      }
+    }
+
+    if (linkingVal === undefined || linkingVal === null || linkingVal === '') {
+      composite[joinTable] = isOneToOne ? null : [];
+      composite[joinTable.replace(/s$/, '')] = isOneToOne ? null : [];
+      continue;
+    }
+
+    try {
+      const sql = `SELECT * FROM "${joinTable}" WHERE "${toCol}"::text = $1::text ${isOneToOne ? 'LIMIT 1' : 'LIMIT 200'}`;
+      const [rows] = await pool.query(sql, [String(linkingVal)]);
+      const tableSingular = joinTable.replace(/s$/, '');
+
+      if (isOneToOne) {
+        const childRow = rows && rows[0] ? parseJsonLikeFields(rows[0]) : null;
+        composite[joinTable] = childRow;
+        composite[tableSingular] = childRow;
+        if (childRow) {
+          for (const [colName, colVal] of Object.entries(childRow)) {
+            composite[`${joinTable}.${colName}`] = colVal;
+            composite[`${tableSingular}.${colName}`] = colVal;
+            if (composite[colName] === undefined) {
+              composite[colName] = colVal;
+            }
+          }
+        }
+      } else {
+        const childRows = (rows || []).map(parseJsonLikeFields);
+        composite[joinTable] = childRows;
+        composite[tableSingular] = childRows;
+        composite[`${joinTable}`] = childRows;
+      }
+    } catch (err) {
+      console.warn(`[documents] Error fetching internal joined table ${joinTable}:`, err.message);
+      composite[joinTable] = isOneToOne ? null : [];
+      composite[joinTable.replace(/s$/, '')] = isOneToOne ? null : [];
+    }
+  }
+
+  return composite;
+}
+
+/**
+ * Fetches the data record a template's Preview/Generate/bulk-validate needs,
+ * routing to either single-table or cross-table multi-table retrieval.
+ */
 async function fetchTemplateRecord(template, recordId) {
-  console.log('[documents] fetchTemplateRecord - template.data_source_table:', template.data_source_table, 'recordId:', recordId);
-  console.log('[documents] template.data_source_connection_id:', template.data_source_connection_id);
-  
+  let dataSourceConfig = null;
+  if (template.data_source_config) {
+    try {
+      dataSourceConfig = typeof template.data_source_config === 'string'
+        ? JSON.parse(template.data_source_config)
+        : template.data_source_config;
+    } catch {}
+  }
+
+  const primaryTable = dataSourceConfig?.primary_table || template.data_source_table;
+  const hasJoinedTables = Array.isArray(dataSourceConfig?.joined_tables) && dataSourceConfig.joined_tables.length > 0;
+
   if (template.data_source_connection_id) {
-    console.log('[documents] Using external datasource');
     const config = await loadConnectionConfig(template.data_source_connection_id);
     if (!config) {
       throw Object.assign(
@@ -224,15 +314,17 @@ async function fetchTemplateRecord(template, recordId) {
         { status: 400 }
       );
     }
-    return fetchExternalRecordById(config, template.data_source_table, recordId);
+    if (hasJoinedTables) {
+      return fetchCrossTableRecord(config, dataSourceConfig, recordId);
+    }
+    return fetchExternalRecordById(config, primaryTable, recordId);
   }
-  console.log('[documents] Using internal datasource - calling fetchInternalRecordById');
-  const record = await fetchInternalRecordById(template.data_source_table, recordId);
-  console.log('[documents] Record fetched:', record ? 'SUCCESS' : 'NULL');
-  if (record) {
-    console.log('[documents] Record fields:', Object.keys(record));
+
+  // Internal datasource
+  if (hasJoinedTables) {
+    return fetchInternalCrossTableRecord(dataSourceConfig, recordId);
   }
-  return record;
+  return fetchInternalRecordById(primaryTable, recordId);
 }
 
 /**
@@ -384,14 +476,9 @@ async function generateSingleDocument({ template, recordId, userId }) {
   const docId = generateDocId(); // FR-015
   const verificationId = generateVerificationId(); // Secure Delivery module: opaque public QR identifier
   
-  // Generate QR codes in parallel for faster execution
-  const [hashVerifyFooterHtml, deliveryVerifyFooterHtml] = await Promise.all([
-    buildTamperProofFooterHtml(docId, VERIFY_BASE_URL), // FR-016, FR-034
-    buildDeliveryVerificationQrHtml(verificationId, VERIFY_BASE_URL)
-  ]);
-  
-  // Keep the concatenated version for metadata persistence
-  const tamperProofFooterHtml = `${hashVerifyFooterHtml}${deliveryVerifyFooterHtml}`;
+  // Draft PDFs carry DRAFT watermark only; Verification Code & signed footer are embedded at approval before signing
+  const hashVerifyFooterHtml = '';
+  const deliveryVerifyFooterHtml = '';
 
   const fullHtml = assembleDocumentHtml({
     headerHtml,
@@ -453,7 +540,87 @@ async function generateSingleDocument({ template, recordId, userId }) {
 }
 
 /**
- * POST /api/documents/generate   body: { template_id, record_id }
+ * Resolves and authorizes the target document_requests.id when generating a document:
+ * 1. When explicitRequestId is supplied, validates ID format, existence, Generator assignment ownership,
+ *    eligible status, and non-duplicate generation (failing closed with 400/403/404/409).
+ * 2. When omitted, auto-links only active unassigned-doc requests assigned to userId (or unassigned
+ *    admin-reviewed requests if caller is an Admin).
+ */
+async function resolveTargetRequestIdForGeneration({ explicitRequestId, userId, userRole, recordId }) {
+  const isAdmin = ['super_admin', 'system_admin'].includes(userRole);
+  if (explicitRequestId !== undefined && explicitRequestId !== null && explicitRequestId !== '') {
+    const parsed = parseInt(explicitRequestId, 10);
+    if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== String(explicitRequestId).trim()) {
+      throw Object.assign(new Error('Invalid document request ID.'), { status: 400 });
+    }
+    const [drRows] = await pool.query(
+      `SELECT dr.id, dr.assigned_to, dr.status, dr.generated_doc_id, gd.deleted_at AS existing_doc_deleted_at
+       FROM document_requests dr
+       LEFT JOIN generated_docs gd ON gd.id = dr.generated_doc_id
+       WHERE dr.id = ? AND dr.deleted_at IS NULL`,
+      [parsed]
+    );
+    if (!drRows || drRows.length === 0) {
+      throw Object.assign(new Error('Document request not found.'), { status: 404 });
+    }
+    const dr = drRows[0];
+    if (!isAdmin && Number(dr.assigned_to) !== Number(userId)) {
+      throw Object.assign(new Error('You are not assigned to generate a document for this request.'), { status: 403 });
+    }
+    if (dr.generated_doc_id && !dr.existing_doc_deleted_at) {
+      throw Object.assign(new Error('A document has already been generated for this request.'), { status: 409 });
+    }
+    if (!isAdmin && !['Assigned', 'In Progress'].includes(dr.status)) {
+      throw Object.assign(new Error(`Request is not eligible for generation (status: ${dr.status}).`), { status: 409 });
+    }
+    if (isAdmin && ['Delivered', 'Rejected', 'Archived'].includes(dr.status)) {
+      throw Object.assign(new Error(`Request is not eligible for generation (status: ${dr.status}).`), { status: 409 });
+    }
+    return dr.id;
+  }
+
+  const cleanRecordId = String(recordId || '').trim();
+  try {
+    if (userId && cleanRecordId) {
+      const [exactRows] = await pool.query(
+        `SELECT id FROM document_requests
+         WHERE deleted_at IS NULL AND generated_doc_id IS NULL
+           AND assigned_to = ? AND LOWER(employee_id) = LOWER(?)
+           AND status IN ('Assigned', 'In Progress')
+         ORDER BY updated_at DESC, id DESC LIMIT 1`,
+        [userId, cleanRecordId]
+      );
+      if (exactRows && exactRows.length > 0) return exactRows[0].id;
+    }
+    if (userId) {
+      const [assignedRows] = await pool.query(
+        `SELECT id FROM document_requests
+         WHERE deleted_at IS NULL AND generated_doc_id IS NULL
+           AND assigned_to = ?
+           AND status IN ('Assigned', 'In Progress')
+         ORDER BY updated_at DESC, id DESC LIMIT 1`,
+        [userId]
+      );
+      if (assignedRows && assignedRows.length > 0) return assignedRows[0].id;
+    }
+    if (isAdmin && cleanRecordId) {
+      const [empRows] = await pool.query(
+        `SELECT id FROM document_requests
+         WHERE deleted_at IS NULL AND generated_doc_id IS NULL
+           AND assigned_to IS NULL
+           AND LOWER(employee_id) = LOWER(?)
+           AND status IN ('Under Review')
+         ORDER BY updated_at DESC, id DESC LIMIT 1`,
+        [cleanRecordId]
+      );
+      if (empRows && empRows.length > 0) return empRows[0].id;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * POST /api/documents/generate   body: { template_id, record_id, request_id? }
  * FR-014..FR-018: single PDF generation.
  */
 async function generateDocument(req, res) {
@@ -464,20 +631,56 @@ async function generateDocument(req, res) {
   }
 
   try {
+    const resolvedRequestId = await resolveTargetRequestIdForGeneration({
+      explicitRequestId: request_id,
+      userId: req.user.id,
+      userRole: req.user.role,
+      recordId: record_id,
+    });
+
     const template = await loadTemplate(template_id);
     if (!template) {
       return res.status(404).json({ success: false, message: 'Template not found.' });
     }
 
-    const doc = await generateSingleDocument({ template, recordId: record_id, userId: req.user.id });
+    if (resolvedRequestId) {
+      try {
+        const { recordRequestMilestoneOnce, emitRequestProgressUpdate } = require('./documentRequestController');
+        await recordRequestMilestoneOnce({
+          requestId: resolvedRequestId,
+          toStatus: 'In Progress',
+          changedBy: req.user.id,
+          actionName: 'DOCUMENT_GENERATION_STARTED',
+          userFacingMessage: `Started generating document from template "${template.name}".`,
+        });
+        await emitRequestProgressUpdate(resolvedRequestId);
+      } catch { /* ignore */ }
+    }
+
+    let doc;
+    try {
+      doc = await generateSingleDocument({ template, recordId: record_id, userId: req.user.id });
+    } catch (genErr) {
+      if (resolvedRequestId) {
+        try {
+          const { emitRequestProgressUpdate } = require('./documentRequestController');
+          await pool.query(
+            `INSERT INTO document_request_history (request_id, from_status, to_status, action_name, changed_by, user_facing_message)
+             VALUES (?, 'In Progress', 'In Progress', 'DOCUMENT_GENERATION_FAILED', ?, ?)`,
+            [resolvedRequestId, req.user.id, `Document generation failed: ${genErr.message}`]
+          ).catch(() => {});
+          await emitRequestProgressUpdate(resolvedRequestId);
+        } catch { /* ignore */ }
+      }
+      throw genErr;
+    }
 
     // Link to document_requests if this was generated for a recipient request
-    if (request_id) {
+    if (resolvedRequestId) {
       try {
-        const reqId = parseInt(request_id, 10);
         const [drRows] = await pool.query(
           'SELECT id, status, request_number, user_id, requester_name, requester_email, employee_id FROM document_requests WHERE id = ?',
-          [reqId]
+          [resolvedRequestId]
         );
         if (drRows.length > 0) {
           const dr = drRows[0];
@@ -485,7 +688,7 @@ async function generateDocument(req, res) {
             `UPDATE document_requests 
              SET generated_doc_id = ?, template_id = ?, status = 'In Progress', updated_at = CURRENT_TIMESTAMP
              WHERE id = ?`,
-            [doc.id, template.id, reqId]
+            [doc.id, template.id, resolvedRequestId]
           );
           await pool.query(
             `UPDATE generated_docs
@@ -498,8 +701,12 @@ async function generateDocument(req, res) {
           await pool.query(
             `INSERT INTO document_request_history (request_id, from_status, to_status, action_name, changed_by, user_facing_message)
              VALUES (?, ?, 'In Progress', 'DOCUMENT_GENERATED', ?, ?)`,
-            [reqId, dr.status, req.user.id, `Document ${doc.doc_uuid} generated for request ${dr.request_number}.`]
+            [resolvedRequestId, dr.status, req.user.id, `Document ${doc.doc_uuid} generated for request ${dr.request_number}.`]
           ).catch((e) => console.warn('[documents] doc_history insert warning:', e.message));
+          try {
+            const { emitRequestProgressUpdate } = require('./documentRequestController');
+            await emitRequestProgressUpdate(resolvedRequestId);
+          } catch { /* ignore */ }
         }
       } catch (linkErr) {
         console.warn('[documents] Could not link request_id to generated doc:', linkErr.message);
@@ -647,7 +854,29 @@ async function downloadDocument(req, res) {
     }
     const doc = rows[0];
 
-    // Allow all roles permitted to generate/track documents to view and download.
+    // Enforce RBAC + ownership/assignment access control on direct PDF download/view
+    const role = req.user?.role;
+    const isAdmin = role === 'super_admin' || role === 'system_admin';
+    const isOwner = Number(doc.generated_by) === Number(req.user?.id);
+    if (!isAdmin && !isOwner) {
+      let authorized = false;
+      if (role === 'generator') {
+        const [reqRows] = await pool.query(
+          'SELECT 1 FROM document_requests WHERE generated_doc_id = ? AND assigned_to = ? AND deleted_at IS NULL LIMIT 1',
+          [doc.id, req.user.id]
+        );
+        authorized = reqRows.length > 0;
+      } else if (role === 'approver') {
+        const [sigRows] = await pool.query(
+          'SELECT 1 FROM signature_requests WHERE doc_id = ? AND approver_id = ? LIMIT 1',
+          [doc.id, req.user.id]
+        );
+        authorized = sigRows.length > 0;
+      }
+      if (!authorized) {
+        return res.status(403).json({ success: false, message: 'You are not authorized to access this document.' });
+      }
+    }
 
     if (doc.deleted_at) {
       return res.status(410).json({ success: false, message: 'This document has been deleted. It can still be checked on the Verify Document page using its Doc ID.' });
@@ -663,6 +892,13 @@ async function downloadDocument(req, res) {
     let resolvedPath = await resolveDocFilePath(doc);
 
     if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+      if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
+        return res.status(410).json({
+          success: false,
+          message: 'Finalized document file is missing from secure storage and cannot be regenerated without invalidating its cryptographic seal.',
+          details: { docId: doc.doc_uuid },
+        });
+      }
       console.log(`[documents] download: file not found for doc ${doc.id}, attempting on-demand regeneration...`);
       try {
         const regenerated = await regenerateDocument(doc);
@@ -845,7 +1081,7 @@ async function getNotifyTokenMeta(req, res) {
     // minted for THIS specific reject event, so it should keep describing that event.
     const outcome = doc.signature_status === 'rejected'
       ? 'rejected'
-      : (doc.status === 'signed' || doc.status === 'delivered')
+      : (doc.status === 'final' || doc.status === 'signed' || doc.status === 'delivered')
         ? 'signed'
         : 'other';
 
@@ -1052,8 +1288,8 @@ async function deliverViaNotifyToken(req, res) {
     if (!doc) return res.status(404).json({ success: false, message: 'Document not found.' });
     if (doc.deleted_at) return res.status(410).json({ success: false, message: 'This document has been deleted.' });
     if (doc.revoked_at) return res.status(410).json({ success: false, message: 'This document has been revoked.' });
-    if (doc.status !== 'signed' && doc.status !== 'delivered') {
-      return res.status(409).json({ success: false, message: 'Only a signed document can be delivered.' });
+    if (!['final', 'signed', 'delivered'].includes(doc.status)) {
+      return res.status(409).json({ success: false, message: 'Only a finalized or signed document can be delivered.' });
     }
     if (!fs.existsSync(doc.file_path)) {
       return res.status(410).json({ success: false, message: 'File no longer exists on disk.' });
@@ -1084,6 +1320,26 @@ async function deliverViaNotifyToken(req, res) {
 
     if (method === 'email_attachment') {
       // ── email_attachment path ──────────────────────────────────────────────
+      const placeholderHash = require('../utils/secureDeliveryToken').hashToken(`email_attachment_${doc.id}_${Date.now()}`);
+      const [ins] = await pool.query(
+        `INSERT INTO document_deliveries
+          (doc_id, recipient_email, recipient_name, delivery_method,
+           secure_token_hash, token_expiry, otp_code, otp_expiry,
+           email_status, plain_copy_email_status, delivery_status, created_by)
+         VALUES (?, ?, ?, 'email_attachment', ?, NOW(), 'N/A', NOW(), 'queued', 'not_sent', 0, ?)`,
+        [doc.id, recipientEmail, recipientName, placeholderHash, doc.generated_by]
+      );
+      const deliveryId = ins.insertId;
+      try {
+        const { recordDocMilestoneByDocId } = require('./documentRequestController');
+        await recordDocMilestoneByDocId(doc.id, {
+          actionName: 'DELIVERY_IN_PROGRESS',
+          changedBy: doc.generated_by,
+          userFacingMessage: 'Document delivery in progress (email attachment).',
+          once: false,
+        });
+      } catch { /* ignore */ }
+
       let emailStatus = 'failed';
       try {
         const pdfBuffer = fs.readFileSync(doc.file_path);
@@ -1096,21 +1352,29 @@ async function deliverViaNotifyToken(req, res) {
         emailStatus = sendResult.success ? 'sent' : 'failed';
       } catch (e) { console.error('[documents] deliverViaNotifyToken attachment error:', e.message); }
 
-      const placeholderHash = require('../utils/secureDeliveryToken').hashToken(`email_attachment_${doc.id}_${Date.now()}`);
-      const [ins] = await pool.query(
-        `INSERT INTO document_deliveries
-          (doc_id, recipient_email, recipient_name, delivery_method,
-           secure_token_hash, token_expiry, otp_code, otp_expiry,
-           email_status, plain_copy_email_status, sent_at, created_by)
-         VALUES (?, ?, ?, 'email_attachment', ?, NOW(), 'N/A', NOW(), ?, 'not_sent', NOW(), ?)`,
-        [doc.id, recipientEmail, recipientName, placeholderHash, emailStatus, doc.generated_by]
+      await pool.query(
+        'UPDATE document_deliveries SET email_status = ?, delivery_status = ?, sent_at = NOW() WHERE id = ?',
+        [emailStatus, emailStatus === 'sent' ? 1 : 0, deliveryId]
       );
-      if (doc.status === 'signed') {
+      if (emailStatus === 'sent' && (doc.status === 'signed' || doc.status === 'final')) {
         await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
+        await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
       }
+      try {
+        const { recordDocMilestoneByDocId } = require('./documentRequestController');
+        await recordDocMilestoneByDocId(doc.id, {
+          actionName: emailStatus === 'sent' ? 'DOCUMENT_DELIVERED' : 'DELIVERY_FAILED',
+          toStatus: emailStatus === 'sent' ? 'Delivered' : 'Approved',
+          changedBy: doc.generated_by,
+          userFacingMessage: emailStatus === 'sent'
+            ? `Document delivered via email to ${recipientEmail}.`
+            : `Email delivery failed for ${recipientEmail}.`,
+          once: emailStatus === 'sent',
+        });
+      } catch { /* ignore */ }
       await recordAudit({
         docId: doc.id, action: 'SECURE_DELIVER',
-        details: { deliveryId: ins.insertId, recipientEmail, method: 'email_attachment', via: 'notify_token' },
+        details: { deliveryId, recipientEmail, method: 'email_attachment', via: 'notify_token' },
         req,
       });
       return res.status(201).json({
@@ -1139,17 +1403,39 @@ async function deliverViaNotifyToken(req, res) {
       [doc.id, recipientEmail, recipientName, tokenHash, tokenExpiryDate(), otpHash, otpExpiryDate(), doc.generated_by]
     );
     const deliveryId = ins.insertId;
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(doc.id, {
+        actionName: 'DELIVERY_IN_PROGRESS',
+        changedBy: doc.generated_by,
+        userFacingMessage: 'Secure document delivery in progress.',
+        once: false,
+      });
+    } catch { /* ignore */ }
 
     const { subject, html } = templates.secureDeliveryReady({ recipientName, docId: doc.doc_uuid, secureUrl, otpCode });
     const linkResult = await sendMail({ to: recipientEmail, subject, html });
     await pool.query(
-      'UPDATE document_deliveries SET email_status = ?, sent_at = NOW() WHERE id = ?',
-      [linkResult.success ? 'sent' : 'failed', deliveryId]
+      'UPDATE document_deliveries SET email_status = ?, delivery_status = ?, sent_at = NOW() WHERE id = ?',
+      [linkResult.success ? 'sent' : 'failed', linkResult.success ? 1 : 0, deliveryId]
     );
 
-    if (doc.status === 'signed') {
+    if (linkResult.success && (doc.status === 'signed' || doc.status === 'final')) {
       await pool.query("UPDATE generated_docs SET status = 'delivered' WHERE id = ?", [doc.id]);
+      await pool.query("UPDATE document_requests SET status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
     }
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(doc.id, {
+        actionName: linkResult.success ? 'DOCUMENT_DELIVERED' : 'DELIVERY_FAILED',
+        toStatus: linkResult.success ? 'Delivered' : 'Approved',
+        changedBy: doc.generated_by,
+        userFacingMessage: linkResult.success
+          ? `Secure delivery link sent to ${recipientEmail}.`
+          : `Secure delivery email failed for ${recipientEmail}.`,
+        once: linkResult.success,
+      });
+    } catch { /* ignore */ }
     await recordAudit({
       docId: doc.id, action: 'SECURE_DELIVER',
       details: { deliveryId, recipientEmail, method: 'secure_link_otp', via: 'notify_token', linkEmailSent: linkResult.success },
@@ -1202,7 +1488,10 @@ async function validateBulkGeneration(req, res) {
         }
 
         const missingFields = requiredFields.filter((fieldPath) => {
-          // field paths look like "employee.salary" or "salary" depending on how they were authored
+          // Check full dotted path first (e.g. departments.department_name)
+          const val = getByPath(record, fieldPath);
+          if (val !== undefined && val !== null && val !== '') return false;
+          // Fallback to leaf key (e.g. salary)
           const parts = fieldPath.split('.');
           const key = parts[parts.length - 1];
           return record[key] === undefined || record[key] === null || record[key] === '';
@@ -1425,6 +1714,13 @@ async function resubmitDocument(req, res) {
       });
     }
 
+    if (doc.status === 'final' || doc.is_locked) {
+      return res.status(409).json({
+        success: false,
+        message: 'This document has been finalized and cryptographically locked and cannot be resubmitted.',
+      });
+    }
+
     if (doc.status !== 'draft' && doc.status !== 'delivered') {
       return res.status(409).json({
         success: false,
@@ -1624,6 +1920,28 @@ await pool.query(
       [id]
     );
 
+    // Keep linked document_requests pointed at the newly generated resubmitted document & sync progress
+    await pool.query(
+      `UPDATE document_requests SET generated_doc_id = ?, status = 'In Progress', updated_at = CURRENT_TIMESTAMP
+       WHERE generated_doc_id = ? AND deleted_at IS NULL`,
+      [newDoc.id, id]
+    ).catch(() => {});
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(newDoc.id, {
+        actionName: 'DOCUMENT_GENERATED',
+        changedBy: req.user.id,
+        userFacingMessage: `Corrected document ${newDoc.docUuid} generated and resubmitted.`,
+        once: false,
+      });
+      await recordDocMilestoneByDocId(newDoc.id, {
+        actionName: 'APPROVAL_INITIATED',
+        changedBy: req.user.id,
+        userFacingMessage: `Corrected document sent to ${signatureResult.approverName} for approval.`,
+        once: false,
+      });
+    } catch { /* ignore */ }
+
     // ------------------------------------------------------------
     // 11. Audit the resubmission
     // ------------------------------------------------------------
@@ -1775,6 +2093,12 @@ async function getRejectionContext(req, res) {
     if (doc.deleted_at) {
       return res.status(410).json({ success: false, message: 'This document has already been deleted.' });
     }
+    if (doc.status === 'final' || doc.is_locked) {
+      return res.status(409).json({
+        success: false,
+        message: 'This document has been finalized and cryptographically locked and cannot be modified or resubmitted.',
+      });
+    }
 
     let docMeta = {};
     try {
@@ -1891,6 +2215,12 @@ async function correctAndResubmitDocument(req, res) {
     if (doc.deleted_at) {
       return res.status(410).json({ success: false, message: 'This document has already been deleted.' });
     }
+    if (doc.status === 'final' || doc.is_locked) {
+      return res.status(409).json({
+        success: false,
+        message: 'This document has been finalized and cryptographically locked and cannot be modified or resubmitted.',
+      });
+    }
 
     let docMeta = {};
     try {
@@ -2006,6 +2336,28 @@ async function correctAndResubmitDocument(req, res) {
     // Supersede the old rejected document
     await pool.query('UPDATE generated_docs SET deleted_at = NOW() WHERE id = ?', [doc.id]);
 
+    // Keep linked document_requests pointed at the corrected document & sync progress
+    await pool.query(
+      `UPDATE document_requests SET generated_doc_id = ?, status = 'In Progress', updated_at = CURRENT_TIMESTAMP
+       WHERE generated_doc_id = ? AND deleted_at IS NULL`,
+      [newDoc.id, doc.id]
+    ).catch(() => {});
+    try {
+      const { recordDocMilestoneByDocId } = require('./documentRequestController');
+      await recordDocMilestoneByDocId(newDoc.id, {
+        actionName: 'DOCUMENT_GENERATED',
+        changedBy: req.user.id,
+        userFacingMessage: `Corrected document ${newDoc.docUuid} generated and resubmitted.`,
+        once: false,
+      });
+      await recordDocMilestoneByDocId(newDoc.id, {
+        actionName: 'APPROVAL_INITIATED',
+        changedBy: req.user.id,
+        userFacingMessage: `Corrected document sent to ${signatureResult.approverName} for approval.`,
+        once: false,
+      });
+    } catch { /* ignore */ }
+
     // Record audit log
     await recordAudit({
       userId: req.user.id,
@@ -2044,6 +2396,138 @@ async function correctAndResubmitDocument(req, res) {
   }
 }
 
+/**
+ * Resolves an approved document from an opaque approval_view_token for an authenticated recipient.
+ * Enforces:
+ *   1. Valid non-empty token format & SHA-256 hash match in DB
+ *   2. Non-expired approval_view_token_expiry
+ *   3. Document is approved/finalized and not deleted/revoked
+ *   4. Authenticated req.user strictly matches the intended recipient (user_id or email)
+ */
+async function resolveAuthorizedApprovedDocByToken(rawToken, authUser) {
+  if (!rawToken || typeof rawToken !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(rawToken.trim())) {
+    return { ok: false, status: 401, message: 'This document link is invalid.' };
+  }
+  if (!authUser || !authUser.id) {
+    return { ok: false, status: 401, message: 'Authentication is required to view this document.' };
+  }
+
+  const tokenHash = sha256(Buffer.from(rawToken.trim(), 'utf8'));
+  const [docs] = await pool.query(
+    `SELECT gd.id, gd.doc_uuid, gd.status, gd.file_path, gd.verification_code,
+            gd.recipient_id, gd.recipient_email, gd.recipient_name,
+            gd.signed_at, gd.finalized_at, gd.deleted_at, gd.revoked_at,
+            gd.approval_view_token_expiry, gd.metadata,
+            t.name AS template_name, t.category AS template_category
+     FROM generated_docs gd
+     LEFT JOIN templates t ON t.id = gd.template_id
+     WHERE gd.approval_view_token_hash = $1
+     LIMIT 1`,
+    [tokenHash]
+  );
+
+  if (!docs || docs.length === 0) {
+    return { ok: false, status: 401, message: 'This document link is invalid or has already been replaced.' };
+  }
+  const doc = docs[0];
+
+  if (!doc.approval_view_token_expiry || new Date(doc.approval_view_token_expiry) < new Date()) {
+    return { ok: false, status: 410, message: 'This secure document link has expired.' };
+  }
+  if (doc.deleted_at || doc.revoked_at || !['final', 'signed', 'delivered'].includes(doc.status)) {
+    return { ok: false, status: 410, message: 'This document is no longer available.' };
+  }
+
+  const [reqRows] = await pool.query(
+    `SELECT dr.id, dr.user_id, dr.requester_email
+     FROM document_requests dr
+     WHERE dr.generated_doc_id = $1 AND dr.deleted_at IS NULL
+     ORDER BY dr.id DESC LIMIT 1`,
+    [doc.id]
+  );
+  const linkedReq = reqRows[0] || null;
+
+  const userEmail = authUser.email ? String(authUser.email).trim().toLowerCase() : '';
+  const idMatch =
+    (doc.recipient_id && Number(doc.recipient_id) === Number(authUser.id)) ||
+    (linkedReq?.user_id && Number(linkedReq.user_id) === Number(authUser.id));
+  const emailMatch =
+    Boolean(userEmail) &&
+    ((doc.recipient_email && String(doc.recipient_email).trim().toLowerCase() === userEmail) ||
+     (linkedReq?.requester_email && String(linkedReq.requester_email).trim().toLowerCase() === userEmail));
+
+  if (!idMatch && !emailMatch) {
+    return { ok: false, status: 403, message: 'You are not authorized to access this document.' };
+  }
+
+  return { ok: true, doc };
+}
+
+/**
+ * GET /api/documents/approved-view/:token   AUTHENTICATED
+ * Returns safe document metadata for an authorized recipient's secure approval email link.
+ */
+async function getApprovedDocMetaByToken(req, res) {
+  try {
+    const resolved = await resolveAuthorizedApprovedDocByToken(req.params.token, req.user);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({ success: false, message: resolved.message });
+    }
+    const { doc } = resolved;
+    return res.status(200).json({
+      success: true,
+      data: {
+        doc_uuid: doc.doc_uuid,
+        template_name: doc.template_name || 'Approved Document',
+        template_category: doc.template_category || null,
+        status: doc.status,
+        verification_code: doc.verification_code || null,
+        signed_at: doc.signed_at || doc.finalized_at || null,
+      },
+    });
+  } catch (err) {
+    console.error('[documents] getApprovedDocMetaByToken error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load document details.' });
+  }
+}
+
+/**
+ * GET /api/documents/approved-view/:token/pdf   AUTHENTICATED
+ * Streams the approved PDF inline to the strictly authorized recipient (no attachment download).
+ */
+async function streamApprovedDocPdfByToken(req, res) {
+  try {
+    const resolved = await resolveAuthorizedApprovedDocByToken(req.params.token, req.user);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({ success: false, message: resolved.message });
+    }
+    const { doc } = resolved;
+
+    const { resolveExistingPdfPath } = require('../utils/verificationStatus');
+    const diskPath = resolveExistingPdfPath(doc.file_path);
+    if (!diskPath || !fs.existsSync(diskPath)) {
+      return res.status(410).json({ success: false, message: 'Approved document file is no longer available.' });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${doc.doc_uuid || 'approved-document'}.pdf"`);
+    res.setHeader('Cache-Control', 'no-store');
+
+    await recordAudit({
+      userId: req.user.id,
+      docId: doc.id,
+      action: 'VIEW',
+      details: { via: 'recipient_approved_link' },
+      req,
+    }).catch(() => {});
+
+    fs.createReadStream(diskPath).pipe(res);
+  } catch (err) {
+    console.error('[documents] streamApprovedDocPdfByToken error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load approved PDF.' });
+  }
+}
+
 module.exports = {
   previewDocument,
   generateDocument,
@@ -2064,4 +2548,7 @@ module.exports = {
   sendDocumentViaNotifyToken,
   deliverViaNotifyToken,
   regenerateDocument,
+  resolveAuthorizedApprovedDocByToken,
+  getApprovedDocMetaByToken,
+  streamApprovedDocPdfByToken,
 };

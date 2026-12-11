@@ -13,6 +13,45 @@ const { generateVerificationId } = require('../utils/secureDeliveryToken');
 const { htmlToPdfBuffer } = require('../utils/pdfGenerator');
 const { buildFileName, buildStoragePath, buildRandomStorageFileName } = require('../utils/fileStorage');
 const { sendMail } = require('../utils/emailService');
+const { publishRecipientProgress, publishNotificationEvent, subscribeUserStream } = require('../utils/realtimeEvents');
+
+/**
+ * Inserts a persistent in-app notification and pushes a live SSE event if the user is connected.
+ */
+async function insertNotificationAndPush({
+  userId,
+  message,
+  requestId = null,
+  senderId = null,
+  link = null,
+  notificationType = 'request_alert',
+}) {
+  if (!userId || !message) return null;
+  try {
+    const [result] = await pool.query(
+      `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
+       VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
+      [userId, message, requestId, senderId, link]
+    );
+    const notifId = result?.insertId || null;
+    publishNotificationEvent(userId, {
+      id: notifId,
+      notification_key: notifId ? `notification-${notifId}` : null,
+      notification_type: notificationType,
+      user_id: userId,
+      message,
+      request_id: requestId,
+      sender_id: senderId,
+      link,
+      target_url: link,
+      is_read: false,
+      created_at: new Date().toISOString(),
+    });
+    return notifId;
+  } catch {
+    return null;
+  }
+}
 
 const VERIFY_BASE_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 
@@ -74,6 +113,90 @@ async function recordRequestHistory({
   }
 }
 
+let globalProgressSeq = 0;
+function nextProgressSequence() {
+  globalProgressSeq += 1;
+  return Date.now() * 1000 + (globalProgressSeq % 1000);
+}
+
+/**
+ * Records a workflow milestone once per request (preventing duplicates on reloads/retries).
+ */
+async function recordRequestMilestoneOnce({
+  requestId,
+  fromStatus = null,
+  toStatus = null,
+  changedBy = null,
+  actionName,
+  userFacingMessage = null,
+  internalNotes = null,
+  metadata = {},
+}) {
+  if (!requestId || !actionName) return false;
+  try {
+    const [existing] = await pool.query(
+      'SELECT id FROM document_request_history WHERE request_id = ? AND action_name = ? LIMIT 1',
+      [requestId, actionName]
+    );
+    if (existing && existing.length > 0) return false;
+    await recordRequestHistory({
+      requestId,
+      fromStatus,
+      toStatus: toStatus || fromStatus || 'In Progress',
+      changedBy,
+      actionName,
+      userFacingMessage,
+      internalNotes,
+      metadata,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Records a milestone on all active requests linked to a generated_docs id and emits SSE updates.
+ */
+async function recordDocMilestoneByDocId(
+  docId,
+  { actionName, toStatus = null, changedBy = null, userFacingMessage = null, metadata = {}, once = true }
+) {
+  if (!docId || !actionName) return [];
+  try {
+    const [rows] = await pool.query(
+      'SELECT id, status FROM document_requests WHERE generated_doc_id = ? AND deleted_at IS NULL',
+      [docId]
+    );
+    for (const r of rows) {
+      if (once) {
+        await recordRequestMilestoneOnce({
+          requestId: r.id,
+          fromStatus: r.status,
+          toStatus: toStatus || r.status,
+          changedBy,
+          actionName,
+          userFacingMessage,
+          metadata,
+        });
+      } else {
+        await recordRequestHistory({
+          requestId: r.id,
+          fromStatus: r.status,
+          toStatus: toStatus || r.status,
+          changedBy,
+          actionName,
+          userFacingMessage,
+          metadata,
+        });
+      }
+    }
+    return await emitRequestProgressUpdateByDocId(docId);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Helper to sync live document status with request status.
  * - Delivered: document delivery completed or confirmed
@@ -82,23 +205,68 @@ async function recordRequestHistory({
  * - Revision Required: document needs revisions; request stays In Progress (NEVER marked Rejected!)
  */
 async function syncRequestDocStatus(request) {
-  if (!request.generated_doc_id) return request.status;
-
   try {
+    // Load persisted workflow milestones from document_request_history
+    const milestones = {};
+    let latestGenFailure = null;
+    let latestSigFailure = null;
+    let latestSigStart = null;
+    let latestDeliveryQueued = null;
+    try {
+      const [histRows] = await pool.query(
+        `SELECT action_name, user_facing_message, created_at
+         FROM document_request_history
+         WHERE request_id = ?
+         ORDER BY created_at ASC, id ASC`,
+        [request.id]
+      );
+      for (const h of histRows || []) {
+        if (!milestones[h.action_name]) {
+          milestones[h.action_name] = h.created_at;
+        }
+        milestones[`${h.action_name}_LATEST`] = h.created_at;
+        if (h.action_name === 'DOCUMENT_GENERATION_FAILED') {
+          latestGenFailure = { at: h.created_at, message: h.user_facing_message };
+        } else if (h.action_name === 'DOCUMENT_GENERATED') {
+          latestGenFailure = null;
+        }
+        if (h.action_name === 'DIGITAL_SIGNATURE_PROCESSING') {
+          latestSigStart = h.created_at;
+          latestSigFailure = null;
+        } else if (h.action_name === 'DIGITAL_SIGNATURE_FAILED') {
+          latestSigFailure = { at: h.created_at, message: h.user_facing_message };
+        } else if (h.action_name === 'DIGITAL_SIGNATURE_VERIFIED') {
+          latestSigFailure = null;
+        }
+        if (h.action_name === 'DELIVERY_IN_PROGRESS') {
+          latestDeliveryQueued = h.created_at;
+        }
+      }
+    } catch { /* ignore when mocked or unavailable */ }
+    request.milestones = milestones;
+    request.latest_gen_failure = latestGenFailure;
+    request.latest_sig_failure = latestSigFailure;
+    request.latest_sig_started_at = latestSigStart;
+    request.latest_delivery_queued_at = latestDeliveryQueued;
+
+    if (!request.generated_doc_id) return request.status;
+
     const [docRows] = await pool.query(
-      `SELECT id, status, generated_at, doc_uuid, deleted_at FROM generated_docs WHERE id = ?`,
+      `SELECT id, status, generated_at, finalized_at, doc_uuid, verification_code, deleted_at FROM generated_docs WHERE id = ?`,
       [request.generated_doc_id]
     );
     const doc = docRows[0];
     if (!doc) return request.status;
 
     request.generated_at = doc.generated_at || null;
+    request.finalized_at = doc.finalized_at || null;
     request.doc_uuid = doc.doc_uuid || request.doc_uuid;
+    request.verification_code = doc.verification_code || request.verification_code || null;
     request.doc_status = doc.status;
 
     // Check signature request status
     const [sigRows] = await pool.query(
-      `SELECT sr.status, sr.rejection_reason, sr.created_at, sr.approved_at, u.full_name AS approver_name
+      `SELECT sr.status, sr.rejection_reason, sr.created_at, sr.approved_at, sr.view_token_used_at, sr.otp_verified_at, u.full_name AS approver_name
        FROM signature_requests sr
        LEFT JOIN users u ON u.id = sr.approver_id
        WHERE sr.doc_id = ?
@@ -111,25 +279,76 @@ async function syncRequestDocStatus(request) {
       request.approver_name = sigRows[0].approver_name;
       request.signature_approved_at = sigRows[0].approved_at;
       request.signature_requested_at = sigRows[0].created_at;
+      request.signature_review_started_at = sigRows[0].otp_verified_at || sigRows[0].view_token_used_at || null;
+    }
+
+    // Check digital signature seal timestamp when applied
+    const [digRows] = await pool.query(
+      `SELECT signature_timestamp FROM digital_signatures WHERE doc_id = ? ORDER BY id DESC LIMIT 1`,
+      [request.generated_doc_id]
+    );
+    if (digRows && digRows.length > 0 && digRows[0].signature_timestamp) {
+      request.digital_signature_applied_at = digRows[0].signature_timestamp;
+    } else if (['final', 'signed', 'approved', 'delivered'].includes(doc.status)) {
+      request.digital_signature_applied_at = doc.finalized_at || request.signature_approved_at || null;
+    } else {
+      request.digital_signature_applied_at = null;
     }
 
     let targetStatus = request.status;
 
-    // Check delivery confirmation
+    // Check actual delivery event using existing document_deliveries columns (no delivered_at column exists)
     const [deliveries] = await pool.query(
-      `SELECT ownership_status, downloaded_at, delivered_at FROM document_deliveries WHERE doc_id = ? ORDER BY id DESC LIMIT 1`,
+      `SELECT id, email_status, delivery_status, delivery_method, sent_at,
+              ownership_status, ownership_confirmed_at, downloaded_at
+       FROM document_deliveries
+       WHERE doc_id = ?
+       ORDER BY id DESC LIMIT 1`,
       [request.generated_doc_id]
     );
     const deliv = deliveries[0];
+    const hasFailedLatestEmail = Boolean(
+      deliv &&
+      deliv.email_status === 'failed' &&
+      Number(deliv.delivery_status) !== 1 &&
+      deliv.ownership_status !== 'CONFIRMED' &&
+      !deliv.downloaded_at
+    );
+    const hasSuccessfulDelivery = Boolean(
+      (deliv && (
+        deliv.email_status === 'sent' ||
+        Number(deliv.delivery_status) === 1 ||
+        deliv.ownership_status === 'CONFIRMED' ||
+        deliv.downloaded_at
+      )) ||
+      (!deliv && doc.status === 'delivered')
+    );
+
     if (deliv) {
-      request.delivery_sent_at = deliv.delivered_at || null;
+      request.delivery_email_status = deliv.email_status || null;
+      request.delivery_method = deliv.delivery_method || null;
       request.delivery_downloaded_at = deliv.downloaded_at || null;
       request.delivery_ownership_status = deliv.ownership_status || null;
+      request.delivery_queued_at = deliv.sent_at || request.latest_delivery_queued_at || null;
+      request.delivery_in_progress = Boolean(
+        deliv.email_status === 'queued' && !hasSuccessfulDelivery && !hasFailedLatestEmail
+      );
+      request.delivery_sent_at = hasSuccessfulDelivery
+        ? (deliv.ownership_confirmed_at || deliv.downloaded_at || deliv.sent_at || null)
+        : null;
+    } else if (doc.status === 'delivered') {
+      // Hand-delivered / physical delivery case with no document_deliveries row
+      request.delivery_in_progress = false;
+      request.delivery_sent_at = doc.finalized_at || request.updated_at || null;
+    } else {
+      request.delivery_in_progress = false;
+      request.delivery_sent_at = null;
     }
 
-    if (doc.status === 'delivered' || (deliv && (deliv.ownership_status === 'CONFIRMED' || deliv.downloaded_at))) {
+    if (hasSuccessfulDelivery) {
       targetStatus = 'Delivered';
-    } else if (doc.status === 'signed' || doc.status === 'approved') {
+    } else if (doc.status === 'final' || doc.status === 'signed' || doc.status === 'approved' || hasFailedLatestEmail) {
+      // Approved or failed email attempt must NEVER be marked Delivered
       targetStatus = 'Approved';
     } else if (['draft', 'pending'].includes(doc.status) && !['Rejected', 'Delivered'].includes(request.status)) {
       // If doc is under revision or draft, request is in progress
@@ -158,216 +377,316 @@ async function syncRequestDocStatus(request) {
 }
 
 /**
- * Derives accurate, real-time workflow stage progress with timestamps for both Recipient and Super Admin.
- * Follows the 7 sequential steps:
- * 1. Request Submitted
- * 2. Administrative Review
- * 3. Information Clarification (only when required)
- * 4. Generator Assignment (when applicable)
- * 5. Document Generation
- * 6. Approval / Revision
- * 7. Document Delivery
+ * Derives simplified, authoritative 5-milestone real-time document progress from persisted DB state
+ * without fabricating steps or percentages:
+ *  1. Request Received    (0 -> 20%)
+ *  2. Document Processing (20 -> 40%)
+ *  3. Approval            (40 -> 60%)
+ *  4. Digital Signature   (60 -> 80%)
+ *  5. Delivery            (80 -> 100%)
  */
 function computeWorkflowProgress(r) {
+  const m = r.milestones || {};
   const isRejected = r.status === 'Rejected';
+  const isInfoRequested = r.status === 'Info Requested';
   const isDelivered = r.status === 'Delivered';
-  const isApproved = r.status === 'Approved' || r.doc_status === 'approved' || r.signature_status === 'approved';
-  const isUnderRevision = (r.signature_status === 'rejected' || r.doc_status === 'revision_required');
-  const isAwaitingApproval = (r.signature_status === 'pending' || r.doc_status === 'pending');
+  const isDeliveryFailed = !isDelivered && r.delivery_email_status === 'failed';
+  const isDeliveryInProgress = !isDelivered && !isDeliveryFailed && Boolean(r.delivery_in_progress);
+  const isApproved =
+    r.status === 'Approved' ||
+    r.doc_status === 'final' ||
+    r.doc_status === 'signed' ||
+    r.doc_status === 'approved' ||
+    r.signature_status === 'approved';
+  const isApprovalRejected = !isApproved && (r.signature_status === 'rejected' || r.doc_status === 'revision_required');
+  const isAwaitingApproval = r.signature_status === 'pending' || r.doc_status === 'pending';
+  const isReviewStarted = Boolean(r.signature_review_started_at || m.APPROVAL_IN_PROGRESS);
+  const isApproverReceived = Boolean(m.APPROVER_RECEIVED || isReviewStarted || isApproved || isDelivered);
   const isGenerated = Boolean(r.generated_doc_id);
+  const isGenFailed = !isGenerated && Boolean(r.latest_gen_failure);
+  const isSigFailed = !isApproved && Boolean(r.latest_sig_failure);
+  const isSigProcessing = !isApproved && !isSigFailed && Boolean(r.latest_sig_started_at);
+  const isSigApplied = Boolean(m.DIGITAL_SIGNATURE_APPLIED || r.digital_signature_applied_at || isApproved || isDelivered);
+  const isDigitallySigned = Boolean(
+    m.DIGITAL_SIGNATURE_VERIFIED ||
+      r.digital_signature_applied_at ||
+      (isApproved && ['final', 'signed', 'delivered'].includes(r.doc_status)) ||
+      isDelivered
+  );
   const isAssigned = Boolean(r.assigned_to);
 
-  let currentStage = 'submitted';
-  let detailedStatus = 'Submitted — Awaiting Review';
+  const receivedAt = m.REQUEST_RECEIVED || m.REQUEST_VALIDATED || r.reviewed_at || r.assigned_at || null;
+  const underReviewAt =
+    m.REQUEST_UNDER_REVIEW || m.REQUEST_VALIDATED || (['Under Review', 'Info Requested', 'Assigned', 'In Progress', 'Approved', 'Delivered', 'Rejected'].includes(r.status) ? (r.reviewed_at || r.updated_at) : null);
+  const acceptedAt =
+    m.REQUEST_ACCEPTED || m.GENERATOR_ASSIGNED || (isAssigned || isGenerated || isApproved || isDelivered ? (r.assigned_at || r.reviewed_at || r.generated_at) : null);
+  const genStartedAt =
+    m.DOCUMENT_GENERATION_STARTED || m.GENERATOR_RECEIVED || m.ASSIGNMENT_ACCEPTED || (r.status === 'In Progress' || isGenerated ? (r.generated_at || r.updated_at) : null);
+
+  const isAccepted = !isRejected && Boolean(acceptedAt || isAssigned || isGenerated || isApproved || isDelivered);
+  const isGenStarted = Boolean(genStartedAt || isGenerated || isGenFailed || r.status === 'In Progress' || r.status === 'Processing');
+
+  // Determine delivery status label & active milestone key
+  let deliveryStatusLabel = 'Pending';
+  let detailedStatus = 'Request Submitted';
+  let currentStage = 'request_received';
 
   if (isRejected) {
-    currentStage = 'rejected';
-    detailedStatus = `Rejected: ${r.rejection_reason || 'Administrative Decision'}`;
+    currentStage = 'request_rejected';
+    detailedStatus = `Request Rejected: ${r.rejection_reason || 'Administrative Decision'}`;
+    deliveryStatusLabel = 'Rejected';
   } else if (isDelivered) {
     currentStage = 'delivered';
-    detailedStatus = 'Delivered & Ready for Download';
-  } else if (isApproved) {
-    currentStage = 'approved';
-    detailedStatus = r.approver_name ? `Approved by ${r.approver_name}` : 'Approved — Ready for Delivery';
-  } else if (isUnderRevision) {
-    currentStage = 'revision';
-    detailedStatus = `Under Revision: ${r.revision_reason || 'Approver requested changes'}`;
-  } else if (isAwaitingApproval) {
-    currentStage = 'awaiting_approval';
-    detailedStatus = r.approver_name ? `Awaiting Approval from ${r.approver_name}` : 'Awaiting Approver Review';
+    detailedStatus = 'Document Successfully Delivered';
+    deliveryStatusLabel = 'Delivered';
+  } else if (isDeliveryFailed) {
+    currentStage = 'delivery_failed';
+    detailedStatus = 'Delivery Failed';
+    deliveryStatusLabel = 'Delivery Failed';
+  } else if (isDeliveryInProgress) {
+    currentStage = 'delivery_in_progress';
+    detailedStatus = 'Delivery in Progress';
+    deliveryStatusLabel = 'Pending Delivery';
+  } else if (isApproved && isDigitallySigned) {
+    currentStage = 'delivery';
+    detailedStatus = r.approver_name ? `Approved by ${r.approver_name} — Ready for Delivery` : 'Ready for Delivery';
+    deliveryStatusLabel = 'Pending Delivery';
+  } else if (isSigFailed) {
+    currentStage = 'digital_signature_failed';
+    detailedStatus = 'Digital Signature Failed';
+    deliveryStatusLabel = 'Processing';
+  } else if (isSigProcessing || (isApproved && !isDigitallySigned)) {
+    currentStage = 'digital_signature';
+    detailedStatus = 'Digital Signature Processing';
+    deliveryStatusLabel = 'Processing';
+  } else if (isApprovalRejected) {
+    currentStage = 'approval_rejected';
+    detailedStatus = `Approval Rejected (${r.revision_reason || 'Revision Required'})`;
+    deliveryStatusLabel = 'Processing';
   } else if (isGenerated) {
-    currentStage = 'generated';
-    detailedStatus = 'Document Generated — Preparing for Approval';
-  } else if (isAssigned) {
-    currentStage = 'generating';
-    detailedStatus = r.assigned_to_name ? `Assigned to ${r.assigned_to_name}` : 'Assigned to Generator';
-  } else if (r.status === 'Under Review') {
-    currentStage = 'review';
-    detailedStatus = 'Under Administrator Review';
-  } else if (r.status === 'Info Requested') {
-    currentStage = 'info_requested';
-    detailedStatus = 'Clarification Requested by Admin';
+    currentStage = 'approval';
+    detailedStatus = isReviewStarted
+      ? `Approver Reviewing (${r.approver_name || 'Approver'})`
+      : isApproverReceived
+      ? `Approver Received Document (${r.approver_name || 'Approver'})`
+      : isAwaitingApproval
+      ? `Pending Approval (${r.approver_name || 'Approver'})`
+      : 'Document Generated — Awaiting Approval Submission';
+    deliveryStatusLabel = 'Processing';
+  } else if (isGenFailed) {
+    currentStage = 'generation_failed';
+    detailedStatus = 'Document Generation Failed';
+    deliveryStatusLabel = 'Processing';
+  } else if (isAccepted) {
+    currentStage = 'document_processing';
+    detailedStatus = isGenStarted
+      ? (r.assigned_to_name ? `Generator Processing (${r.assigned_to_name})` : 'Document Processing in Progress')
+      : (r.assigned_to_name ? `Generator Assigned (${r.assigned_to_name})` : 'Document Processing Queued');
+    deliveryStatusLabel = 'Processing';
+  } else if (isInfoRequested) {
+    currentStage = 'additional_info_required';
+    detailedStatus = 'Additional Information Required';
+    deliveryStatusLabel = 'Action Required';
+  } else if (r.status === 'Under Review' || underReviewAt) {
+    currentStage = 'request_received';
+    detailedStatus = 'Request Under Review';
+    deliveryStatusLabel = 'Pending';
+  } else if (receivedAt) {
+    currentStage = 'request_received';
+    detailedStatus = 'Request Received by System';
+    deliveryStatusLabel = 'Pending';
   }
 
-  const stages = [];
+  // 1. Request Received (20%)
+  const m1Done = isAccepted;
+  const m1Active = !m1Done;
+  const m1Label = isRejected
+    ? (r.rejection_explanation || r.rejection_reason || 'Request rejected by administration')
+    : isInfoRequested
+    ? 'Additional information required from recipient'
+    : m1Done
+    ? 'Request received, reviewed, and accepted'
+    : (r.status === 'Under Review' || underReviewAt)
+    ? 'Request received and under administrative review'
+    : 'Request submitted and received by the system';
 
-  // 1. Request Submitted
-  stages.push({
-    step: 1,
-    id: 'submission',
-    title: 'Request Submitted',
-    label: 'Request Submitted',
-    status: 'Completed',
-    responsible_person: r.requester_name || 'Authorized Recipient',
-    role: 'Recipient',
-    timestamp: r.created_at,
-    completed: true,
-    active: false,
-    details: `Submitted by registered user (${r.requester_email || 'Verified Account'})`,
-  });
+  // 2. Document Processing (40%)
+  const m2Done = !isRejected && isGenerated;
+  const m2Active = !isRejected && m1Done && !m2Done;
+  const m2Label = isGenFailed
+    ? (r.latest_gen_failure?.message || 'Document generation failed')
+    : m2Done
+    ? (r.doc_uuid ? `Document generated successfully (${r.doc_uuid})` : 'Document generated successfully')
+    : isGenStarted
+    ? (r.assigned_to_name ? `${r.assigned_to_name} started processing your document` : 'Document generation in progress')
+    : m2Active
+    ? (r.assigned_to_name ? `Assigned to ${r.assigned_to_name} for generation` : 'Queued for document generation')
+    : 'Waiting for request acceptance';
 
-  // 2. Administrative Review
-  const hasReview = Boolean(r.reviewed_at || r.reviewed_by_name || !['Submitted', 'Pending'].includes(r.status));
-  const isReviewActive = r.status === 'Submitted' || r.status === 'Under Review' || r.status === 'Pending';
+  // 3. Approval (60%)
+  const m3Done = !isRejected && isApproved;
+  const m3Active = !isRejected && m2Done && !m3Done && !isSigFailed;
+  const m3Label = isApprovalRejected
+    ? `Approval rejected — revision required${r.revision_reason ? `: ${r.revision_reason}` : ''}`
+    : m3Done
+    ? `Approved by ${r.approver_name || 'Authorized Approver'}`
+    : isReviewStarted
+    ? `${r.approver_name || 'Approver'} is reviewing the document`
+    : isApproverReceived
+    ? `${r.approver_name || 'Approver'} received the document`
+    : isAwaitingApproval
+    ? `Sent to ${r.approver_name || 'Approver'} for approval`
+    : m3Active
+    ? 'Preparing submission to Approver'
+    : 'Waiting for document generation';
 
-  stages.push({
-    step: 2,
-    id: 'review',
-    title: 'Administrative Review',
-    label: isRejected
-      ? 'Request Rejected by Administrator'
-      : isReviewActive
-      ? 'Administrative Review in Progress'
-      : 'Administrative Review Completed',
-    status: isRejected ? 'Rejected' : isReviewActive ? 'In Progress' : 'Completed',
-    responsible_person: r.reviewed_by_name || 'Super Admin',
-    role: 'Super Admin',
-    timestamp: r.reviewed_at || (hasReview ? r.created_at : null),
-    completed: (hasReview && !isReviewActive) || isRejected,
-    active: isReviewActive,
-    failed: isRejected,
-    details: isRejected
-      ? (r.rejection_explanation || r.rejection_reason || 'Request rejected by Super Admin.')
-      : (r.admin_notes || (isReviewActive ? 'Reviewing request validity and requirements' : 'Verified and accepted')),
-  });
+  // 4. Digital Signature (80%)
+  const m4Done = !isRejected && isDigitallySigned;
+  const m4Active = !isRejected && !m4Done && (isSigProcessing || isSigFailed || m3Done);
+  const m4Label = isSigFailed
+    ? (r.latest_sig_failure?.message || 'Cryptographic digital signature failed')
+    : m4Done
+    ? 'Digital signature applied and cryptographically verified'
+    : isSigApplied
+    ? 'Signature applied; running cryptographic verification'
+    : isSigProcessing
+    ? 'Applying RSA-2048 / X.509 cryptographic signature'
+    : 'Waiting for document approval';
 
-  // 3. Information Clarification (only when required)
-  if (r.status === 'Info Requested' || r.clarification_message) {
-    const isClarificationActive = r.status === 'Info Requested';
-    stages.push({
+  // 5. Delivery (100%)
+  const m5Done = !isRejected && isDelivered;
+  const m5Active = !isRejected && !m5Done && m4Done;
+  const m5Label = isDeliveryFailed
+    ? 'Delivery failed — awaiting retry (not delivered)'
+    : m5Done
+    ? 'Document successfully delivered to recipient'
+    : isDeliveryInProgress
+    ? 'Delivery in progress'
+    : m5Active
+    ? 'Document finalized and ready for delivery'
+    : 'Waiting for verified digital signature';
+
+  const stages = [
+    {
+      step: 1,
+      id: isInfoRequested ? 'clarification' : isRejected ? 'rejection' : 'request_received',
+      title: 'Request Received',
+      percent: 20,
+      label: m1Label,
+      status: isRejected ? 'Rejected' : isInfoRequested ? 'Action Required' : m1Done ? 'Completed' : 'In Progress',
+      responsible_person: r.reviewed_by_name || r.requester_name || 'System',
+      role: isInfoRequested ? 'Recipient' : 'Super Admin',
+      timestamp: isRejected
+        ? (m.REQUEST_REJECTED || r.reviewed_at || r.updated_at || r.created_at)
+        : m1Done
+        ? (acceptedAt || underReviewAt || receivedAt || m.REQUEST_SUBMITTED || r.created_at)
+        : (underReviewAt || receivedAt || m.REQUEST_SUBMITTED || r.created_at),
+      completed: m1Done,
+      active: m1Active,
+      failed: isRejected,
+      is_rejected: isRejected,
+      details: m1Label,
+    },
+    {
+      step: 2,
+      id: 'document_processing',
+      title: 'Document Processing',
+      percent: 40,
+      label: m2Label,
+      status: isGenFailed ? 'Failed' : m2Done ? 'Completed' : m2Active ? 'In Progress' : 'Pending',
+      responsible_person: r.assigned_to_name || 'Document Generator',
+      role: 'Generator',
+      timestamp: isGenFailed
+        ? (r.latest_gen_failure?.at || r.updated_at)
+        : m2Done
+        ? (m.DOCUMENT_GENERATED || r.generated_at)
+        : m2Active
+        ? (genStartedAt || acceptedAt || null)
+        : null,
+      completed: m2Done,
+      active: m2Active,
+      failed: isGenFailed,
+      details: m2Label,
+    },
+    {
       step: 3,
-      id: 'clarification',
-      title: 'Information Clarification',
-      label: isClarificationActive ? 'Clarification Required from Recipient' : 'Clarification Provided',
-      status: isClarificationActive ? 'Clarification Required' : 'Completed',
-      responsible_person: isClarificationActive ? (r.requester_name || 'Recipient') : (r.reviewed_by_name || 'Super Admin'),
-      role: isClarificationActive ? 'Recipient' : 'Super Admin',
-      timestamp: r.clarification_requested_at || r.updated_at,
-      completed: !isClarificationActive && Boolean(r.clarification_response),
-      active: isClarificationActive,
-      details: r.clarification_message
-        ? `Inquiry: "${r.clarification_message}"${r.clarification_response ? ` | Response: "${r.clarification_response}"` : ''}`
-        : (r.clarification_response ? `Response: "${r.clarification_response}"` : null),
-    });
-  }
-
-  // If rejected, do not add subsequent stages
-  if (isRejected) {
-    return {
-      current_stage: 'rejected',
-      detailed_status: `Rejected: ${r.rejection_reason || 'Administrative Decision'}`,
-      assigned_generator: null,
-      is_under_revision: false,
-      is_awaiting_approval: false,
-      approver_name: null,
-      stages,
-    };
-  }
-
-  // 4. Generator Assignment (when applicable)
-  if (isAssigned || isGenerated || isApproved || isDelivered) {
-    const isAssignActive = r.status === 'Assigned';
-    stages.push({
-      step: 4,
-      id: 'assignment',
-      title: 'Generator Assignment',
-      label: r.assigned_to_name ? `Assigned to ${r.assigned_to_name}` : 'Generator Assigned',
-      status: isAssignActive ? 'Assigned' : 'Completed',
-      responsible_person: r.assigned_to_name || 'Document Generator',
-      role: 'Generator',
-      timestamp: r.assigned_at || null,
-      completed: isGenerated || isApproved || isDelivered || ['In Progress', 'Approved', 'Delivered'].includes(r.status),
-      active: isAssignActive,
-      details: r.assignment_instructions ? `Instructions: ${r.assignment_instructions}` : null,
-    });
-  }
-
-  // 5. Document Generation
-  if (isAssigned || isGenerated || isApproved || isDelivered) {
-    const isGenActive = (r.status === 'In Progress' || (isAssigned && !isGenerated));
-    stages.push({
-      step: 5,
-      id: 'generation',
-      title: 'Document Generation',
-      label: isGenerated ? 'Document Generated' : 'Generating Official Document',
-      status: isGenerated ? 'Completed' : (isGenActive ? 'In Progress' : 'Pending'),
-      responsible_person: r.assigned_to_name || 'Document Generator',
-      role: 'Generator',
-      timestamp: r.generated_at || null,
-      completed: isGenerated,
-      active: isGenActive,
-      details: isGenerated && r.doc_uuid ? `Document UUID: ${r.doc_uuid}` : null,
-    });
-  }
-
-  // 6. Approval / Revision
-  if (isGenerated || isApproved || isDelivered || isAwaitingApproval || isUnderRevision) {
-    const isApprovalActive = isAwaitingApproval || isUnderRevision;
-    stages.push({
-      step: 6,
-      id: 'approval_revision',
-      title: 'Approval / Revision',
-      label: isUnderRevision
-        ? 'Under Revision'
-        : isApproved
-        ? `Approved by ${r.approver_name || 'Authorized Signer'}`
-        : 'Awaiting Approver Signature',
-      status: isUnderRevision
-        ? 'Under Revision'
-        : isApproved
-        ? 'Completed'
-        : (isAwaitingApproval ? 'Awaiting Signature' : 'Pending'),
-      responsible_person: r.approver_name || 'Authorized Signer',
+      id: 'approval',
+      title: 'Approval',
+      percent: 60,
+      label: m3Label,
+      status: isApprovalRejected ? 'Action Required' : m3Done ? 'Completed' : m3Active ? 'In Progress' : 'Pending',
+      responsible_person: r.approver_name || 'Authorized Approver',
       role: 'Approver',
-      timestamp: r.signature_approved_at || null,
-      completed: isApproved || isDelivered,
-      active: isApprovalActive,
-      details: isUnderRevision && r.revision_reason ? `Revision: ${r.revision_reason}` : (isApproved ? 'Cryptographically stamped & approved' : null),
-    });
-  }
-
-  // 7. Document Delivery
-  if (isApproved || isDelivered) {
-    stages.push({
-      step: 7,
+      timestamp: m3Done
+        ? (m.DOCUMENT_APPROVED || r.signature_approved_at || r.finalized_at || null)
+        : isApprovalRejected
+        ? (m.APPROVAL_REJECTED_LATEST || r.updated_at || null)
+        : m3Active
+        ? (m.APPROVAL_IN_PROGRESS || r.signature_review_started_at || m.APPROVAL_INITIATED || r.signature_requested_at || null)
+        : null,
+      completed: m3Done,
+      active: m3Active,
+      failed: isApprovalRejected,
+      details: m3Label,
+    },
+    {
+      step: 4,
+      id: 'digital_signature',
+      title: 'Digital Signature',
+      percent: 80,
+      label: m4Label,
+      status: isSigFailed ? 'Failed' : m4Done ? 'Completed' : m4Active ? 'In Progress' : 'Pending',
+      responsible_person: r.approver_name || 'DAS Certification Authority',
+      role: 'Cryptographic Seal',
+      timestamp: isSigFailed
+        ? (r.latest_sig_failure?.at || r.updated_at || null)
+        : m4Done
+        ? (m.DIGITAL_SIGNATURE_VERIFIED || r.digital_signature_applied_at || r.finalized_at || r.signature_approved_at || null)
+        : m4Active
+        ? (m.DIGITAL_SIGNATURE_PROCESSING_LATEST || r.latest_sig_started_at || null)
+        : null,
+      completed: m4Done,
+      active: m4Active,
+      failed: isSigFailed,
+      details: m4Label,
+    },
+    {
+      step: 5,
       id: 'delivery',
-      title: 'Document Delivery',
-      label: isDelivered ? 'Document Delivered & Available' : 'Ready for Delivery',
-      status: isDelivered ? 'Completed' : 'Pending',
+      title: 'Delivery',
+      percent: 100,
+      label: m5Label,
+      status: isDeliveryFailed ? 'Failed' : m5Done ? 'Completed' : m5Active ? 'In Progress' : 'Pending',
       responsible_person: r.requester_name || 'Recipient',
-      role: 'Recipient',
-      timestamp: r.delivery_sent_at || r.delivery_downloaded_at || (isDelivered ? r.updated_at : null),
-      completed: isDelivered,
-      active: isApproved && !isDelivered,
-      details: isDelivered ? 'Securely delivered to recipient' : 'Ready for release',
-    });
-  }
+      role: 'Delivery',
+      timestamp: isDeliveryFailed
+        ? (m.DELIVERY_FAILED_LATEST || r.updated_at || null)
+        : m5Done
+        ? (m.DOCUMENT_DELIVERED || r.delivery_sent_at || r.delivery_downloaded_at || r.updated_at || null)
+        : m5Active
+        ? (m.DELIVERY_IN_PROGRESS_LATEST || r.delivery_queued_at || m.READY_FOR_DELIVERY || r.finalized_at || null)
+        : null,
+      completed: m5Done,
+      active: m5Active,
+      failed: isDeliveryFailed,
+      details: m5Label,
+    },
+  ];
+
+  // Progress strictly counts only completed major milestones (20% each; 100% ONLY when delivered)
+  const completedCount = stages.filter((s) => s.completed && !s.failed).length;
+  const progressPercent = completedCount * 20;
+  const stageRank = completedCount + (stages.some((s) => s.active) ? 0.5 : 0);
 
   return {
     current_stage: currentStage,
+    stage_rank: stageRank,
     detailed_status: detailedStatus,
+    delivery_status_label: deliveryStatusLabel,
+    progress_percent: progressPercent,
+    delivered_at: m5Done ? (m.DOCUMENT_DELIVERED || r.delivery_sent_at || r.delivery_downloaded_at || r.updated_at || null) : null,
     assigned_generator: r.assigned_to_name || null,
-    is_under_revision: isUnderRevision,
+    is_under_revision: isApprovalRejected,
     is_awaiting_approval: isAwaitingApproval,
     approver_name: r.approver_name || null,
     stages,
@@ -783,17 +1102,13 @@ async function createRequest(req, res) {
     );
 
     for (const sa of superAdmins) {
-      await pool.query(
-        `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-         VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-        [
-          sa.id,
-          notifMessageText,
-          newRequestId,
-          req.user.id,
-          `/admin/document-requests/${newRequestId}`
-        ]
-      ).catch(() => {});
+      await insertNotificationAndPush({
+        userId: sa.id,
+        message: notifMessageText,
+        requestId: newRequestId,
+        senderId: req.user.id,
+        link: `/admin/document-requests/${newRequestId}`,
+      });
 
       if (sa.email) {
         sendMail({
@@ -853,6 +1168,8 @@ async function createRequest(req, res) {
       details: { requestId: newRequestId, requestNumber, purpose: cleanPurpose, documentType: docTypeFinal },
       req,
     }).catch(() => {});
+
+    await emitRequestProgressUpdate(newRequestId);
 
     return res.status(201).json({
       success: true,
@@ -931,20 +1248,17 @@ async function resubmitRequest(req, res) {
     });
 
     // Notify Super Admins
-    const [superAdmins] = await pool.query("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1");
+    const [superAdmins] = await pool.query("SELECT id FROM users WHERE role IN ('super_admin', 'system_admin') AND is_active = 1");
     for (const sa of superAdmins) {
-      await pool.query(
-        `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-         VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-        [
-          sa.id,
-          `Request ${dr.request_number} was resubmitted by ${dr.requester_name} with corrections.`,
-          id,
-          req.user.id,
-          `/admin/document-requests?request=${id}`
-        ]
-      ).catch(() => {});
+      await insertNotificationAndPush({
+        userId: sa.id,
+        message: `Request ${dr.request_number} was resubmitted by ${dr.requester_name} with corrections.`,
+        requestId: id,
+        senderId: req.user.id,
+        link: `/admin/document-requests/${id}`,
+      });
     }
+    await emitRequestProgressUpdate(id);
 
     await recordAudit({
       userId: req.user.id,
@@ -1007,23 +1321,19 @@ async function respondClarification(req, res) {
       "SELECT id, email, full_name FROM users WHERE role IN ('super_admin', 'system_admin') AND is_active = 1"
     );
     for (const sa of superAdmins) {
-      await pool.query(
-        `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-         VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-        [
-          sa.id,
-          `Clarification response provided by ${dr.requester_name} for request ${dr.request_number} (${dr.document_type}): ${response.trim()}`,
-          id,
-          req.user.id,
-          `/admin/document-requests?request=${id}`
-        ]
-      ).catch(() => {});
+      await insertNotificationAndPush({
+        userId: sa.id,
+        message: `Clarification response provided by ${dr.requester_name} for request ${dr.request_number} (${dr.document_type}): ${response.trim()}`,
+        requestId: id,
+        senderId: req.user.id,
+        link: `/admin/document-requests/${id}`,
+      });
 
       if (sa.email) {
         sendMail({
           to: sa.email,
           subject: `Clarification Provided: Request ${dr.request_number} - ${dr.requester_name}`,
-          text: `Recipient ${dr.requester_name} has responded to the clarification request for ${dr.document_type} (${dr.request_number}):\n\n"${response.trim()}"\n\nReview Request:\n${VERIFY_BASE_URL}/admin/document-requests?request=${id}`,
+          text: `Recipient ${dr.requester_name} has responded to the clarification request for ${dr.document_type} (${dr.request_number}):\n\n"${response.trim()}"\n\nReview Request:\n${VERIFY_BASE_URL}/admin/document-requests/${id}`,
           html: `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px; background: #ffffff;">
               <h2 style="margin-top: 0; color: #1e293b; font-size: 20px; border-bottom: 2px solid #10b981; padding-bottom: 8px;">
@@ -1047,6 +1357,8 @@ async function respondClarification(req, res) {
       }
     }
 
+    await emitRequestProgressUpdate(id);
+
     return res.status(200).json({ success: true, message: 'Clarification submitted successfully.' });
   } catch (err) {
     console.error('[documentRequests] respondClarification error:', err);
@@ -1068,6 +1380,7 @@ async function getMyRequests(req, res) {
         t.name AS template_name,
         t.category AS template_category,
         gd.doc_uuid,
+        gd.verification_code,
         gd.file_path,
         gd.verification_id,
         gd.status AS doc_status,
@@ -1085,9 +1398,7 @@ async function getMyRequests(req, res) {
     );
 
     for (const row of rows) {
-      if (row.generated_doc_id) {
-        await syncRequestDocStatus(row);
-      }
+      await syncRequestDocStatus(row);
       row.workflow_progress = computeWorkflowProgress(row);
     }
 
@@ -1179,7 +1490,7 @@ async function getMyReceivedDocuments(req, res) {
        LEFT JOIN templates t ON t.id = gd.template_id
        LEFT JOIN users u_gen ON u_gen.id = gd.generated_by
        LEFT JOIN document_deliveries deliv ON deliv.doc_id = gd.id
-       WHERE dr.user_id = ? AND gd.deleted_at IS NULL AND (gd.status IN ('signed', 'delivered') OR dr.status IN ('Approved', 'Delivered'))
+       WHERE dr.user_id = ? AND gd.deleted_at IS NULL AND (gd.status IN ('final', 'signed', 'delivered') OR dr.status IN ('Approved', 'Delivered'))
        ORDER BY gd.generated_at DESC`,
       [req.user.id]
     );
@@ -1213,6 +1524,7 @@ async function getRequestTimeline(req, res) {
               u_assignee.full_name AS assigned_to_name,
               u_reviewer.full_name AS reviewed_by_name,
               gd.doc_uuid,
+              gd.verification_code,
               gd.status AS doc_status
        FROM document_requests dr
        LEFT JOIN users u_requester ON u_requester.id = dr.user_id
@@ -1233,9 +1545,34 @@ async function getRequestTimeline(req, res) {
       return res.status(403).json({ success: false, message: 'Access denied.' });
     }
 
-    if (dr.generated_doc_id) {
-      await syncRequestDocStatus(dr);
+    if (isAdmin) {
+      const recordedRecv = await recordRequestMilestoneOnce({
+        requestId: id,
+        fromStatus: dr.status,
+        toStatus: dr.status,
+        changedBy: req.user.id,
+        actionName: 'REQUEST_RECEIVED',
+        userFacingMessage: 'Request received and opened by administration.',
+      });
+      if (recordedRecv) {
+        emitRequestProgressUpdate(id).catch(() => {});
+      }
     }
+    if (isAssignedGen) {
+      const recordedGenRecv = await recordRequestMilestoneOnce({
+        requestId: id,
+        fromStatus: dr.status,
+        toStatus: dr.status,
+        changedBy: req.user.id,
+        actionName: 'GENERATOR_RECEIVED',
+        userFacingMessage: `Assigned generator (${req.user.full_name || 'Generator'}) opened the request.`,
+      });
+      if (recordedGenRecv) {
+        emitRequestProgressUpdate(id).catch(() => {});
+      }
+    }
+
+    await syncRequestDocStatus(dr);
     const workflow = computeWorkflowProgress(dr);
 
     const [historyRows] = await pool.query(
@@ -1337,6 +1674,7 @@ async function getAllRequests(req, res) {
         t.name AS template_name,
         t.category AS template_category,
         gd.doc_uuid,
+        gd.verification_code,
         gd.status AS doc_status,
         u_assignee.full_name AS assigned_to_name,
         u_assignee.email AS assigned_to_email,
@@ -1353,9 +1691,7 @@ async function getAllRequests(req, res) {
     );
 
     for (const row of rows) {
-      if (row.generated_doc_id) {
-        await syncRequestDocStatus(row);
-      }
+      await syncRequestDocStatus(row);
       row.workflow_progress = computeWorkflowProgress(row);
     }
 
@@ -1384,6 +1720,7 @@ async function getRequestById(req, res) {
         t.category AS template_category,
         t.data_source_table,
         gd.doc_uuid,
+        gd.verification_code,
         gd.status AS doc_status,
         gd.verification_id,
         u_requester.avatar_url AS requester_avatar,
@@ -1412,9 +1749,34 @@ async function getRequestById(req, res) {
       return res.status(403).json({ success: false, message: 'Access denied.' });
     }
 
-    if (dr.generated_doc_id) {
-      await syncRequestDocStatus(dr);
+    if (isAdmin) {
+      const recordedRecv = await recordRequestMilestoneOnce({
+        requestId: id,
+        fromStatus: dr.status,
+        toStatus: dr.status,
+        changedBy: req.user.id,
+        actionName: 'REQUEST_RECEIVED',
+        userFacingMessage: 'Request received and opened by administration.',
+      });
+      if (recordedRecv) {
+        emitRequestProgressUpdate(id).catch(() => {});
+      }
     }
+    if (isAssignedGen) {
+      const recordedGenRecv = await recordRequestMilestoneOnce({
+        requestId: id,
+        fromStatus: dr.status,
+        toStatus: dr.status,
+        changedBy: req.user.id,
+        actionName: 'GENERATOR_RECEIVED',
+        userFacingMessage: `Assigned generator (${req.user.full_name || 'Generator'}) opened the request.`,
+      });
+      if (recordedGenRecv) {
+        emitRequestProgressUpdate(id).catch(() => {});
+      }
+    }
+
+    await syncRequestDocStatus(dr);
 
     const [historyRows] = await pool.query(
       `SELECT 
@@ -1484,27 +1846,32 @@ async function validateRequest(req, res) {
       [req.user.id, notes || null, id]
     );
 
+    await recordRequestMilestoneOnce({
+      requestId: id,
+      fromStatus: dr.status,
+      toStatus: 'Under Review',
+      changedBy: req.user.id,
+      actionName: 'REQUEST_RECEIVED',
+      userFacingMessage: 'Request received by administration.',
+    });
     await recordRequestHistory({
       requestId: id,
       fromStatus: dr.status,
       toStatus: 'Under Review',
       changedBy: req.user.id,
       actionName: 'REQUEST_VALIDATED',
-      userFacingMessage: 'Super Admin validated the request. Proceeding to generation/assignment.',
+      userFacingMessage: 'Super Admin validated the request and placed it under review.',
       internalNotes: notes || null,
     });
 
-    await pool.query(
-      `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-      [
-        dr.user_id,
-        `Your document request (${dr.request_number}) has been validated by Super Admin.`,
-        id,
-        req.user.id,
-        `/my-requests`
-      ]
-    ).catch(() => {});
+    await insertNotificationAndPush({
+      userId: dr.user_id,
+      message: `Your document request (${dr.request_number}) has been validated by Super Admin.`,
+      requestId: id,
+      senderId: req.user.id,
+      link: `/my-requests/${id}`,
+    });
+    await emitRequestProgressUpdate(id);
 
     await recordAudit({
       userId: req.user.id,
@@ -1559,17 +1926,14 @@ async function requestMoreInfo(req, res) {
     });
 
     // In-system notification to Recipient
-    await pool.query(
-      `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-      [
-        dr.user_id,
-        `Additional Information Requested for ${dr.document_type || 'Request'} (${dr.request_number}): ${message.trim()}`,
-        id,
-        req.user.id,
-        `/my-requests`
-      ]
-    ).catch(() => {});
+    await insertNotificationAndPush({
+      userId: dr.user_id,
+      message: `Additional Information Requested for ${dr.document_type || 'Request'} (${dr.request_number}): ${message.trim()}`,
+      requestId: id,
+      senderId: req.user.id,
+      link: `/my-requests/${id}`,
+    });
+    await emitRequestProgressUpdate(id);
 
     // Email notification to Recipient's registered email
     const recipientEmail = dr.requester_email;
@@ -1675,17 +2039,14 @@ async function rejectRequest(req, res) {
 
     // Notify Recipient
     const resubmitNotice = resubmissionAllowed ? ' You may correct the information and resubmit.' : ' Resubmission is not permitted for this request.';
-    await pool.query(
-      `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-      [
-        dr.user_id,
-        `Your document request (${dr.request_number}) was rejected. Reason: ${categoryLabel}.${resubmitNotice}`,
-        id,
-        req.user.id,
-        `/my-requests`
-      ]
-    ).catch(() => {});
+    await insertNotificationAndPush({
+      userId: dr.user_id,
+      message: `Your document request (${dr.request_number}) was rejected. Reason: ${categoryLabel}.${resubmitNotice}`,
+      requestId: id,
+      senderId: req.user.id,
+      link: `/my-requests/${id}`,
+    });
+    await emitRequestProgressUpdate(id);
 
     await recordAudit({
       userId: req.user.id,
@@ -1757,6 +2118,23 @@ async function assignGenerator(req, res) {
       [genUser.id, cleanPriority, cleanDueDate, cleanInstructions, req.user.id, id]
     );
 
+    await recordRequestMilestoneOnce({
+      requestId: id,
+      fromStatus: dr.status,
+      toStatus: 'Assigned',
+      changedBy: req.user.id,
+      actionName: 'REQUEST_RECEIVED',
+      userFacingMessage: 'Request received by administration.',
+    });
+    await recordRequestMilestoneOnce({
+      requestId: id,
+      fromStatus: dr.status,
+      toStatus: 'Assigned',
+      changedBy: req.user.id,
+      actionName: 'REQUEST_ACCEPTED',
+      userFacingMessage: `Request accepted and assigned to ${genUser.full_name}.`,
+      metadata: { generatorId: genUser.id, generatorName: genUser.full_name },
+    });
     await recordRequestHistory({
       requestId: id,
       fromStatus: dr.status,
@@ -1770,17 +2148,14 @@ async function assignGenerator(req, res) {
 
     // Notify Generator
     const notifMessage = `Super Admin ${req.user.full_name} assigned request "${dr.document_type || dr.purpose}" (${dr.request_number}) to you. Priority: ${cleanPriority}.`;
-    await pool.query(
-      `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-      [
-        genUser.id,
-        notifMessage,
-        id,
-        req.user.id,
-        `/admin/document-requests?request=${id}`
-      ]
-    ).catch(() => {});
+    await insertNotificationAndPush({
+      userId: genUser.id,
+      message: notifMessage,
+      requestId: id,
+      senderId: req.user.id,
+      link: `/admin/document-requests/${id}`,
+    });
+    await emitRequestProgressUpdate(id);
 
     await recordAudit({
       userId: req.user.id,
@@ -1828,6 +2203,8 @@ async function acceptAssignment(req, res) {
       actionName: 'ASSIGNMENT_ACCEPTED',
       userFacingMessage: 'Document generator accepted assignment and started processing.',
     });
+
+    await emitRequestProgressUpdate(id);
 
     return res.status(200).json({ success: true, message: 'Assignment accepted. Request is now in progress.' });
   } catch (err) {
@@ -1899,7 +2276,32 @@ async function generatePdfForRequestCore({ dr, template, reqUser, approverId = n
     generatedDateHtml: automaticDateHtml,
   });
 
-  const pdfBuffer = await htmlToPdfBuffer(fullHtml);
+  await recordRequestMilestoneOnce({
+    requestId: dr.id,
+    fromStatus: dr.status,
+    toStatus: 'In Progress',
+    changedBy: reqUser.id,
+    actionName: 'DOCUMENT_GENERATION_STARTED',
+    userFacingMessage: `Started generating document from template "${template.name}".`,
+    metadata: { templateId: template.id },
+  });
+  await emitRequestProgressUpdate(dr.id);
+
+  let pdfBuffer;
+  try {
+    pdfBuffer = await htmlToPdfBuffer(fullHtml);
+  } catch (pdfErr) {
+    await recordRequestHistory({
+      requestId: dr.id,
+      fromStatus: dr.status,
+      toStatus: dr.status,
+      changedBy: reqUser.id,
+      actionName: 'DOCUMENT_GENERATION_FAILED',
+      userFacingMessage: `Document generation failed: ${pdfErr.message}`,
+    });
+    await emitRequestProgressUpdate(dr.id);
+    throw pdfErr;
+  }
   const fileHash = sha256(pdfBuffer);
   const fileName = buildFileName(template.name, record.employee_id || dr.user_id);
   const storageFileName = buildRandomStorageFileName();
@@ -2001,11 +2403,20 @@ async function generateDocForRequest(req, res) {
     if (drRows.length === 0) return res.status(404).json({ success: false, message: 'Request not found.' });
     const dr = drRows[0];
 
-    // Authorization check
+    // Authorization & eligibility checks
     const isAdmin = [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN].includes(req.user.role);
-    const isAssigned = req.user.role === 'generator' && dr.assigned_to === req.user.id;
+    const isAssigned = req.user.role === 'generator' && Number(dr.assigned_to) === Number(req.user.id);
     if (!isAdmin && !isAssigned) {
       return res.status(403).json({ success: false, message: 'You are not authorized to generate a document for this request.' });
+    }
+    if (dr.deleted_at) {
+      return res.status(404).json({ success: false, message: 'Request not found.' });
+    }
+    if (dr.generated_doc_id) {
+      return res.status(409).json({ success: false, message: 'A document has already been generated for this request.' });
+    }
+    if (!isAdmin && !['Assigned', 'In Progress'].includes(dr.status)) {
+      return res.status(409).json({ success: false, message: `Request is not eligible for generation (status: ${dr.status}).` });
     }
 
     const resolvedTemplateId = template_id || dr.template_id;
@@ -2021,40 +2432,33 @@ async function generateDocForRequest(req, res) {
       dr,
       template,
       reqUser: req.user,
-      approverId,
+      approverId: approver_id || null,
       req,
     });
 
     // Notify Super Admin if generator generated it
     if (req.user.role === 'generator') {
-      const [superAdmins] = await pool.query("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1");
+      const [superAdmins] = await pool.query("SELECT id FROM users WHERE role IN ('super_admin', 'system_admin') AND is_active = 1");
       for (const sa of superAdmins) {
-        await pool.query(
-          `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-           VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-          [
-            sa.id,
-            `Generator ${req.user.full_name} generated document ${genResult.docUuid} for request ${dr.request_number}.`,
-            dr.id,
-            req.user.id,
-            `/admin/document-requests?request=${dr.id}`
-          ]
-        ).catch(() => {});
+        await insertNotificationAndPush({
+          userId: sa.id,
+          message: `Generator ${req.user.full_name} generated document ${genResult.docUuid} for request ${dr.request_number}.`,
+          requestId: dr.id,
+          senderId: req.user.id,
+          link: `/admin/document-requests/${dr.id}`,
+        });
       }
     }
 
     // Notify Recipient
-    await pool.query(
-      `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, FALSE, CURRENT_TIMESTAMP)`,
-      [
-        dr.user_id,
-        `Your document for request ${dr.request_number} has been generated and is undergoing processing.`,
-        dr.id,
-        req.user.id,
-        `/my-requests`
-      ]
-    ).catch(() => {});
+    await insertNotificationAndPush({
+      userId: dr.user_id,
+      message: `Your document for request ${dr.request_number} has been generated and is undergoing processing.`,
+      requestId: dr.id,
+      senderId: req.user.id,
+      link: `/my-requests/${dr.id}`,
+    });
+    await emitRequestProgressUpdate(dr.id);
 
     await recordAudit({
       userId: req.user.id,
@@ -2315,9 +2719,9 @@ async function updateRecipientRequest(req, res) {
 
 /**
  * DELETE /api/document-requests/:id (Super Admin or Recipient Owner)
- * Safe soft-deletion / archival of document request.
- * Enforces ownership and stage protection: recipients can only cancel/delete requests
- * in 'Submitted' or 'Pending' status. Preserves historical records, audit logs, and related documents.
+ * Safe soft-deletion / archival of an individual document request.
+ * Enforces strict ownership so only the owning user (or admin) can delete a single selected request.
+ * Preserves historical records, audit logs, and related documents.
  */
 async function deleteRequest(req, res) {
   const id = parseInt(req.params.id, 10);
@@ -2336,30 +2740,29 @@ async function deleteRequest(req, res) {
     }
 
     const isAdmin = ['super_admin', 'system_admin'].includes(req.user.role);
-    if (!isAdmin) {
-      // Recipient ownership check
-      if (dr.user_id !== req.user.id) {
-        return res.status(403).json({ success: false, message: 'You are not authorized to delete this request.' });
-      }
-      // Stage check: only allow delete for Submitted or Pending
-      if (!['Submitted', 'Pending'].includes(dr.status)) {
-        return res.status(400).json({
-          success: false,
-          message: 'This request has already progressed and can no longer be deleted.',
-        });
-      }
+    if (!isAdmin && Number(dr.user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'You are not authorized to delete this request.' });
     }
 
     const newStatus = isAdmin ? 'Archived' : 'Cancelled';
 
-    await pool.query(
-      `UPDATE document_requests 
-       SET deleted_at = CURRENT_TIMESTAMP, 
-           status = ?, 
-           updated_at = CURRENT_TIMESTAMP 
-       WHERE id = ?`,
-      [newStatus, id]
-    );
+    const updateSql = isAdmin
+      ? `UPDATE document_requests
+         SET deleted_at = CURRENT_TIMESTAMP,
+             status = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND deleted_at IS NULL`
+      : `UPDATE document_requests
+         SET deleted_at = CURRENT_TIMESTAMP,
+             status = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND user_id = ? AND deleted_at IS NULL`;
+    const updateParams = isAdmin ? [newStatus, id] : [newStatus, id, req.user.id];
+
+    const [delRes] = await pool.query(updateSql, updateParams);
+    if (!delRes || delRes.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: 'Request not found or already deleted.' });
+    }
 
     // Dismiss and mark read any pending in-system notifications for this request so it is immediately removed from alerts
     await pool.query(
@@ -2438,11 +2841,111 @@ async function updateRequestStatus(req, res) {
       userFacingMessage: `Status updated to ${status || dr.status}.`,
     });
 
+    await emitRequestProgressUpdate(id);
+
     return res.status(200).json({ success: true, message: 'Request status updated.' });
   } catch (err) {
     console.error('[documentRequests] updateStatus error:', err);
     return res.status(500).json({ success: false, message: 'Failed to update status.' });
   }
+}
+
+/**
+ * Loads a single request row synced with generated_docs / signature_requests / document_deliveries
+ * and attaches computed 10-stage workflow_progress.
+ */
+async function fetchSyncedRequestRowById(requestId) {
+  const [rows] = await pool.query(
+    `SELECT
+      dr.*,
+      COALESCE(u_requester.full_name, dr.requester_name) AS requester_name,
+      COALESCE(u_requester.email, dr.requester_email) AS requester_email,
+      t.name AS template_name,
+      t.category AS template_category,
+      gd.doc_uuid,
+      gd.verification_code,
+      gd.file_path,
+      gd.verification_id,
+      gd.status AS doc_status,
+      u_assignee.full_name AS assigned_to_name,
+      u_reviewer.full_name AS reviewed_by_name
+     FROM document_requests dr
+     LEFT JOIN users u_requester ON u_requester.id = dr.user_id
+     LEFT JOIN templates t ON t.id = dr.template_id
+     LEFT JOIN generated_docs gd ON gd.id = dr.generated_doc_id
+     LEFT JOIN users u_assignee ON u_assignee.id = dr.assigned_to
+     LEFT JOIN users u_reviewer ON u_reviewer.id = dr.reviewed_by
+     WHERE dr.id = ? AND dr.deleted_at IS NULL`,
+    [requestId]
+  );
+  if (!rows || rows.length === 0) return null;
+  const row = rows[0];
+  await syncRequestDocStatus(row);
+  row.workflow_progress = computeWorkflowProgress(row);
+  return row;
+}
+
+/**
+ * Emits a real-time SSE progress snapshot strictly to the recipient owning requestId.
+ */
+async function emitRequestProgressUpdate(requestId, eventType = 'request_progress') {
+  if (!requestId) return null;
+  try {
+    const row = await fetchSyncedRequestRowById(requestId);
+    if (!row || !row.user_id) return null;
+    publishRecipientProgress(row.user_id, {
+      type: eventType,
+      sequence: nextProgressSequence(),
+      requestId: row.id,
+      userId: row.user_id,
+      status: row.status,
+      workflow_progress: row.workflow_progress,
+      request: row,
+      timestamp: new Date().toISOString(),
+    });
+    return row;
+  } catch (err) {
+    console.warn('[documentRequests] emitRequestProgressUpdate warn:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Emits a real-time SSE progress snapshot for any active recipient requests linked to docId.
+ */
+async function emitRequestProgressUpdateByDocId(docId, eventType = 'request_progress') {
+  if (!docId) return [];
+  try {
+    const [rows] = await pool.query(
+      'SELECT id FROM document_requests WHERE generated_doc_id = ? AND deleted_at IS NULL',
+      [docId]
+    );
+    const updated = [];
+    for (const r of rows) {
+      const row = await emitRequestProgressUpdate(r.id, eventType);
+      if (row) updated.push(row);
+    }
+    return updated;
+  } catch (err) {
+    console.warn('[documentRequests] emitRequestProgressUpdateByDocId warn:', err.message);
+    return [];
+  }
+}
+
+/**
+ * GET /api/document-requests/my/stream
+ * Authenticated SSE endpoint pushing real-time progress updates exclusively for req.user.id.
+ */
+async function streamMyRequests(req, res) {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  subscribeUserStream(req.user.id, res);
 }
 
 module.exports = {
@@ -2459,6 +2962,12 @@ module.exports = {
   getMyRequestStats,
   getMyReceivedDocuments,
   getRequestTimeline,
+  streamMyRequests,
+  emitRequestProgressUpdate,
+  emitRequestProgressUpdateByDocId,
+  recordRequestMilestoneOnce,
+  recordDocMilestoneByDocId,
+  insertNotificationAndPush,
   getAllRequests,
   getRequestById,
   validateRequest,
@@ -2474,4 +2983,5 @@ module.exports = {
   updateRecipientRequest,
   updateRequestStatus,
   syncRequestDocStatus,
+  computeWorkflowProgress,
 };

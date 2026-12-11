@@ -103,6 +103,12 @@ export default function SuperAdminRequestsPage() {
   };
 
   useEffect(() => {
+    const deepReqId = searchParams.get('request');
+    if (deepReqId) {
+      navigate(`/admin/document-requests/${encodeURIComponent(deepReqId)}`, { replace: true });
+      return;
+    }
+
     loadAll();
 
     // Real-time automatic polling every 4 seconds without manual refresh
@@ -203,11 +209,11 @@ export default function SuperAdminRequestsPage() {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: '1.65rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
-            {isGenerator ? 'Assigned Document Requests' : 'Document Requests Management'}
+            {isGenerator ? 'Assigned Documents' : 'Document Requests Management'}
           </h1>
           <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '0.86rem' }}>
             {isGenerator
-              ? 'Review and fulfill document requests assigned to you by the Super Admin.'
+              ? 'Documents assigned to you by the Super Admin.'
               : 'Review recipient requests, verify authoritative identities, and manage workflows with full-screen inspection.'}
           </p>
         </div>
@@ -479,28 +485,55 @@ export default function SuperAdminRequestsPage() {
                   </div>
                 </div>
 
-                {/* Right Block: Aligned Compact Review Action */}
+                {/* Right Block: Super Admin uses Review; Generator navigates directly to My Documents */}
                 <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => navigate(`/admin/document-requests/${r.id}`)}
-                    style={{
-                      padding: '5px 12px',
-                      fontSize: '0.78rem',
-                      fontWeight: 600,
-                      borderRadius: 6,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      lineHeight: 1.2,
-                      whiteSpace: 'nowrap',
-                    }}
-                    title="Review request details and workflow actions"
-                  >
-                    <span>Review</span>
-                    <IconArrowRight size={12} strokeWidth={2.2} />
-                  </button>
+                  {isGenerator ? (
+                    Boolean(r.assigned_to) &&
+                    Number(r.assigned_to) === Number(user?.id) &&
+                    ['Assigned', 'In Progress'].includes(r.status) &&
+                    !r.generated_doc_id && (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => navigate(`/documents?requestId=${encodeURIComponent(r.id)}`)}
+                        style={{
+                          padding: '6px 14px',
+                          fontSize: '0.8rem',
+                          fontWeight: 600,
+                          borderRadius: 6,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          lineHeight: 1.2,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        <IconGenerate size={13} strokeWidth={2.2} />
+                        <span>Generate</span>
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => navigate(`/admin/document-requests/${r.id}`)}
+                      style={{
+                        padding: '5px 12px',
+                        fontSize: '0.78rem',
+                        fontWeight: 600,
+                        borderRadius: 6,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        lineHeight: 1.2,
+                        whiteSpace: 'nowrap',
+                      }}
+                      title="Review request details and workflow actions"
+                    >
+                      <span>Review</span>
+                      <IconArrowRight size={12} strokeWidth={2.2} />
+                    </button>
+                  )}
                 </div>
               </div>
             );

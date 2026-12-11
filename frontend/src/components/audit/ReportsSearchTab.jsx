@@ -3,8 +3,9 @@ import { auditService } from '../../services/workflowService';
 import { documentService } from '../../services/templateService';
 import { useToast } from '../../hooks/useToast';
 import StatusBadge from './StatusBadge';
+import SignatureDetailsModal from '../common/SignatureDetailsModal';
 
-const STATUSES = ['', 'draft', 'pending', 'signed', 'rejected', 'delivered'];
+const STATUSES = ['', 'draft', 'pending', 'final', 'signed', 'rejected', 'delivered'];
 const PAGE_SIZE = 10;
 
 function currentMonthValue() {
@@ -29,6 +30,7 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState(null);
   const [exporting, setExporting] = useState(false);
+  const [signatureModalDoc, setSignatureModalDoc] = useState(null);
 
   const runSearch = async (activeFilters) => {
     setLoading(true);
@@ -206,6 +208,9 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
                       <td>
                         <div style={{ display: 'flex', gap: 4 }}>
                           <button type="button" className="ar-btn ar-btn-ghost ar-btn-sm" onClick={() => handleView(doc.id)}>View</button>
+                          {['final', 'signed', 'delivered'].includes(doc.status) && (
+                            <button type="button" className="ar-btn ar-btn-ghost ar-btn-sm" onClick={() => setSignatureModalDoc(doc)}>View Signatures</button>
+                          )}
                           <button type="button" className="ar-btn ar-btn-ghost ar-btn-sm" onClick={() => onJumpToTimeline?.(doc.doc_uuid)}>Timeline</button>
                         </div>
                       </td>
@@ -299,6 +304,12 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
           </>
         )}
       </div>
+      {signatureModalDoc && (
+        <SignatureDetailsModal
+          doc={signatureModalDoc}
+          onClose={() => setSignatureModalDoc(null)}
+        />
+      )}
     </>
   );
 }

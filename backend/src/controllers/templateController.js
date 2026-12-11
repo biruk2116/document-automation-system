@@ -112,6 +112,11 @@ async function getTemplateById(req, res) {
         ? JSON.parse(template.workflow_config) 
         : template.workflow_config;
     }
+    if (template.data_source_config) {
+      template.data_source_config = typeof template.data_source_config === 'string'
+        ? JSON.parse(template.data_source_config)
+        : template.data_source_config;
+    }
 
     const [placeholders] = await pool.query(
       `SELECT id, field_path, data_type, is_loopable, default_value
@@ -276,7 +281,7 @@ async function savePlaceholders(connection, templateId, headerHtml, bodyHtml, fo
 async function createTemplate(req, res) {
   const {
     name, category, description, header_html, body_html, footer_html,
-    watermark_text, data_source_table, data_source_connection_id, logo_path,
+    watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
     workflow_config,
   } = req.body;
 
@@ -304,12 +309,13 @@ async function createTemplate(req, res) {
     const [rows] = await pool.query(
       `INSERT INTO templates
         (name, category, description, version, header_html, body_html, footer_html,
-         watermark_text, data_source_table, data_source_connection_id, logo_path,
+         watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
          workflow_config, status, created_by)
-       VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12)
+       VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'active', $13)
        RETURNING id, version`,
       [name, category, description || null, header_html || '', body_html || '', footer_html || '',
         watermarkCheck.value, data_source_table || null, data_source_connection_id || null,
+        data_source_config ? (typeof data_source_config === 'string' ? data_source_config : JSON.stringify(data_source_config)) : null,
         logo_path || null,
         workflow_config ? JSON.stringify(workflow_config) : null,
         req.user.id]
@@ -365,7 +371,7 @@ async function updateTemplate(req, res) {
   const { id } = req.params;
   const {
     name, category, description, header_html, body_html, footer_html,
-    watermark_text, data_source_table, data_source_connection_id, logo_path,
+    watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
     workflow_config,
   } = req.body;
 
@@ -393,15 +399,16 @@ async function updateTemplate(req, res) {
     const [rows] = await pool.query(
       `INSERT INTO templates
         (name, category, description, version, parent_template_id, header_html, body_html, footer_html,
-         watermark_text, data_source_table, data_source_connection_id, logo_path,
+         watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
          workflow_config, status, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        RETURNING id, version`,
       [
         name, category, description || null,
         existing.version + 1, existing.id,
         header_html || '', body_html || '', footer_html || '',
         watermarkCheck.value, data_source_table || null, data_source_connection_id || null,
+        data_source_config ? (typeof data_source_config === 'string' ? data_source_config : JSON.stringify(data_source_config)) : (existing.data_source_config || null),
         logo_path || null,
         workflow_config ? JSON.stringify(workflow_config) : null,
         existing.status,

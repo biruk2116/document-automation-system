@@ -5,6 +5,7 @@ import { useToast } from '../../hooks/useToast';
 const STATUS_COLORS = {
   draft:     '#94A3B8', // slate   — neutral, not yet submitted
   pending:   '#F59E0B', // amber   — awaiting action
+  final:     '#059669', // emerald — cryptographically signed & final
   signed:    '#16A34A', // green   — approved/complete
   rejected:  '#EF4444', // red     — needs attention
   delivered: '#0856C3', // teal    — sent to recipient
@@ -13,6 +14,7 @@ const STATUS_COLORS = {
 const STATUS_LABELS = {
   draft: 'Draft',
   pending: 'Pending Approval',
+  final: 'Approved',
   signed: 'Approved / Signed',
   rejected: 'Rejected',
   delivered: 'Delivered',

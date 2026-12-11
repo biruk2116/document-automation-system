@@ -1,11 +1,12 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { pool } = require('../config/db');
 const { generateOtp, hashOtp, verifyOtp, otpExpiryDate, lockoutExpiryDate, MAX_OTP_ATTEMPTS } = require('../utils/otp');
-const { computeSignatureHmac } = require('../utils/hmac');
+const { computeSignatureHmac, computeFinalizationHmac } = require('../utils/hmac');
 const { getSyncedTime } = require('../utils/ntpTime');
-const { sha256 } = require('../utils/documentIntegrity');
+const { sha256, generateUniqueVerificationCode, buildApprovalFooterWithQrHtml } = require('../utils/documentIntegrity');
 const { 
   assembleDocumentHtml, 
   resolveWatermarkForStatus, 
@@ -15,11 +16,36 @@ const {
 const { htmlToPdfBuffer } = require('../utils/pdfGenerator');
 const { sendMail, templates } = require('../utils/emailService');
 const { recordAudit } = require('../utils/auditLog');
+const { getOrCreateApproverCertificate } = require('../utils/approverCertificateService');
+const { signPdfDocument, verifyPdfSignature, stampFinalWatermarkFallback } = require('../utils/pdfCryptoSigner');
+const { retrieveDocumentPdfBuffer } = require('../utils/documentPdfService');
+const { evaluateIndependentVerification, formatRoleLabel } = require('../utils/verificationStatus');
+const { getPublicRootCaInfo } = require('../utils/approverCertificateService');
+const { publishNotificationEvent } = require('../utils/realtimeEvents');
 require('dotenv').config();
+
+function triggerRealtimeProgressSync(docId) {
+  if (!docId) return;
+  try {
+    const { emitRequestProgressUpdateByDocId } = require('./documentRequestController');
+    emitRequestProgressUpdateByDocId(docId).catch(() => {});
+  } catch { /* ignore */ }
+}
+
+async function recordDocMilestone(docId, opts) {
+  if (!docId || !opts?.actionName) return;
+  try {
+    const { recordDocMilestoneByDocId } = require('./documentRequestController');
+    await recordDocMilestoneByDocId(docId, opts);
+  } catch { /* ignore */ }
+}
 
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 const JWT_SECRET = process.env.JWT_SECRET || 'insecure_dev_fallback_secret';
 const VIEW_TOKEN_EXPIRY_HOURS = 24;
+
+// Concurrency guard to prevent duplicate signing operations from rapid/repeated button clicks
+const activeSigningLocks = new Set();
 
 /**
  * FR-022: the email/in-app notification carries a "secure, one-time link" the
@@ -105,6 +131,13 @@ async function runInitiateSignature({ docId, approverId, userId, req, note }) {
 
   await pool.query('UPDATE generated_docs SET status = $1 WHERE id = $2', ['pending', docId]);
 
+  await recordDocMilestone(docId, {
+    actionName: 'APPROVAL_INITIATED',
+    changedBy: userId,
+    userFacingMessage: `Document sent for approval to ${approver.full_name}.`,
+    metadata: { signatureRequestId: result.insertId, approverId: approver.id },
+  });
+
   const { subject, html } = templates.docReadyForSigning({
     approverName: approver.full_name,
     docId: doc.doc_uuid,
@@ -112,7 +145,9 @@ async function runInitiateSignature({ docId, approverId, userId, req, note }) {
     reviewUrl: buildReviewUrl(result.insertId),
     resubmitNote: note && note.trim() ? note.trim() : null,
   });
-  await sendMail({ to: approver.email, subject, html });
+  await sendMail({ to: approver.email, subject, html }).catch((mailErr) => {
+    console.warn('[signatures] Approver notification email warning:', mailErr.message);
+  });
 
   await recordAudit({ userId, docId, action: 'SIGN', details: { event: 'initiated', signatureRequestId: result.insertId }, req });
 
@@ -164,6 +199,15 @@ async function listPendingForApprover(req, res) {
     );
 
     // Return all pending requests - documents should always be accessible.
+    // Record that the assigned Approver received each pending document (non-blocking).
+    for (const r of rows || []) {
+      recordDocMilestone(r.doc_id, {
+        actionName: 'APPROVER_RECEIVED',
+        changedBy: req.user.id,
+        userFacingMessage: `Approver received document ${r.doc_uuid} for review.`,
+      }).catch(() => {});
+    }
+
     // If a file doesn't exist on disk, it will be handled when viewing/downloading.
     const existing = rows.map(({ file_path, ...rest }) => rest); // don't leak the on-disk path to the client
 
@@ -246,6 +290,19 @@ async function viewPendingDocument(req, res) {
     res.setHeader('Content-Type', 'application/pdf');
     // inline (not attachment): opens/renders in the browser rather than triggering a download
     res.setHeader('Content-Disposition', `inline; filename="${meta.fileName || 'document.pdf'}"`);
+
+    // Mark review started when approver opens document in dashboard
+    if (isAssignedApprover) {
+      await pool.query(
+        'UPDATE signature_requests SET view_token_used_at = COALESCE(view_token_used_at, NOW()) WHERE id = $1',
+        [activeSigReq.id]
+      ).catch(() => {});
+      recordDocMilestone(doc.id, {
+        actionName: 'APPROVAL_IN_PROGRESS',
+        changedBy: req.user.id,
+        userFacingMessage: 'Approver opened the document for review.',
+      }).catch(() => {});
+    }
 
     // Async audit logging (non-blocking)
     recordAudit({ 
@@ -393,6 +450,11 @@ async function viewDocumentByToken(req, res) {
     res.setHeader('Content-Disposition', `inline; filename="${meta.fileName || 'document.pdf'}"`);
 
     await recordAudit({ docId: doc.id, action: 'VIEW', details: { via: 'signature_review_link', signatureRequestId: activeSigReq.id }, req });
+    await recordDocMilestone(doc.id, {
+      actionName: 'APPROVAL_IN_PROGRESS',
+      changedBy: activeSigReq.approver_id,
+      userFacingMessage: 'Approver opened the document via secure review link.',
+    });
 
     fs.createReadStream(doc.file_path).pipe(res);
   } catch (err) {
@@ -476,6 +538,11 @@ async function verifyOtpForReviewToken(req, res) {
       action: 'SIGN',
       details: { event: 'otp_verified', signatureRequestId: activeSigReq.id, via: 'public_review_link' },
       req,
+    });
+    await recordDocMilestone(activeSigReq.doc_id, {
+      actionName: 'APPROVAL_IN_PROGRESS',
+      changedBy: activeSigReq.approver_id,
+      userFacingMessage: 'Approver verified identity via OTP for review.',
     });
 
     const [userRows] = await pool.query(
@@ -572,6 +639,11 @@ async function resendOtp(req, res) {
     await sendMail({ to: approver.email, subject, html });
 
     await recordAudit({ userId: req.user.id, docId: sigReq.doc_id, action: 'SIGN', details: { event: 'otp_resent', signatureRequestId: sigReq.id }, req });
+    await recordDocMilestone(sigReq.doc_id, {
+      actionName: 'APPROVAL_IN_PROGRESS',
+      changedBy: req.user.id,
+      userFacingMessage: 'Approver requested OTP and began reviewing document.',
+    });
 
     return res.status(200).json({ success: true, message: `A new OTP was sent to ${approver.email}.` });
   } catch (err) {
@@ -581,94 +653,552 @@ async function resendOtp(req, res) {
 }
 
 /**
- * The actual digital-signing side effects — PDF re-stamp, hash, HMAC, DB updates,
- * generator notification — with NO OTP check of its own. Called only after the
- * caller has already established the Approver's identity, either by validating the
- * OTP code right here in the same request (runApproval, below) or by relying on an
- * OTP verification that already happened earlier in this same one-time link's
- * lifetime (runApprovalPreVerified, below — the OTP-before-view gate).
+ * Transactional cryptographic signing, independent verification, final PDF storage,
+ * unique verification code assignment, and automatic transition to FINAL status.
+ *
+ * Lifecycle enforced strictly:
+ *   DRAFT -> PENDING APPROVAL -> APPROVED -> CRYPTOGRAPHIC SIGNING -> SIGNATURE VERIFICATION -> FINAL
+ *
+ * If ANY cryptographic, verification, or storage step fails, the DB transaction rolls back
+ * completely so the document NEVER transitions to FINAL and no partial code is assigned.
  */
-async function applyApproval(sigReq) {
-  const [docRows] = await pool.query('SELECT * FROM generated_docs WHERE id = $1', [sigReq.doc_id]);
-  const [approverRows] = await pool.query('SELECT id, full_name FROM users WHERE id = $1', [sigReq.approver_id]);
-  
-  if (docRows.length === 0 || approverRows.length === 0) {
-    throw new Error('Document or approver not found');
+async function applyApproval(sigReq, req = null) {
+  const lockKey = `sig_doc_${sigReq.doc_id}`;
+  if (activeSigningLocks.has(lockKey)) {
+    return {
+      ok: false,
+      status: 409,
+      message: 'Cryptographic signing for this document is already in progress. Please wait.',
+    };
   }
-  
-  const doc = docRows[0];
-  const approver = approverRows[0];
+  activeSigningLocks.add(lockKey);
 
-  const { timestamp } = await getSyncedTime(); // FR-026
-  const visualSignatureText = `Digitally Approved by ${approver.full_name} on ${timestamp.toISOString()}`;
+  const client = await pool.connect();
+  let inTransaction = false;
+  let signedFilePath = null;
+  let createdSignedFile = false;
 
-  const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
-  let pieces = meta.renderPieces || {};
+  try {
+    await client.query('BEGIN');
+    inTransaction = true;
 
-  // 1. Keep the visual digital approval banner in doc metadata / footer
-  const signatureHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>${visualSignatureText}</em></p>`;
-  pieces.signatureHtml = signatureHtml;
-  pieces.visualSignatureText = visualSignatureText;
-  pieces.approverName = approver.full_name;
-  pieces.approvedAt = timestamp.toISOString();
+    // 1. Lock signature request & document rows cleanly to prevent duplicate/concurrent approvals
+    const srLockRes = await client.query(
+      'SELECT * FROM signature_requests WHERE id = $1 FOR UPDATE',
+      [sigReq.id]
+    );
+    const lockedSigReq = srLockRes.rows[0];
+    if (!lockedSigReq) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 404, message: 'Signature request not found.' };
+    }
+    if (lockedSigReq.status !== 'pending') {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 409, message: `Request already ${lockedSigReq.status}.` };
+    }
 
-  const stampedHtml = assembleDocumentHtml({
-    ...pieces,
-    watermarkText: resolveWatermarkForStatus('signed', pieces.watermarkText), // FR-017: DRAFT -> FINAL/CONFIDENTIAL on approval
-    signatureHtml,
-  });
-  const pdfBuffer = await htmlToPdfBuffer(stampedHtml);
-  const newHash = sha256(pdfBuffer);
+    const docLockRes = await client.query(
+      'SELECT * FROM generated_docs WHERE id = $1 FOR UPDATE',
+      [lockedSigReq.doc_id]
+    );
+    const doc = docLockRes.rows[0];
+    if (!doc || doc.deleted_at) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 404, message: 'Document not found or has been deleted.' };
+    }
+    if (doc.revoked_at) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 409, message: 'Document has been revoked and cannot be finalized.' };
+    }
+    if (doc.status === 'final' || doc.is_locked) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 409, message: 'Document has already been finalized and locked.' };
+    }
 
-  const fileDir = path.dirname(doc.file_path);
-  if (!fs.existsSync(fileDir)) {
-    fs.mkdirSync(fileDir, { recursive: true });
+    const approverRes = await client.query(
+      'SELECT id, full_name, email, role FROM users WHERE id = $1',
+      [lockedSigReq.approver_id]
+    );
+    const approver = approverRes.rows[0];
+    if (!approver || !['approver', 'super_admin', 'system_admin'].includes(approver.role)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 403, message: 'Unauthorized signer: approver role required.' };
+    }
+    if (doc.generated_by === Number(approver.id)) {
+      await client.query('ROLLBACK');
+      inTransaction = false;
+      return { ok: false, status: 403, message: 'Self-approval is not permitted.' };
+    }
+
+    const { timestamp } = await getSyncedTime(); // FR-026
+    console.log(`[signatures] Starting cryptographic approval & finalization for doc #${doc.id} (${doc.doc_uuid}) by approver #${approver.id} (${approver.full_name})`);
+
+    // 2. Retrieve original draft PDF bytes & ensure valid %PDF- (pass transaction client to avoid row-lock deadlock)
+    const { buffer: originalPdfBuffer, resolvedPath, source } = await retrieveDocumentPdfBuffer(doc, { dbClient: client });
+    console.log(`[signatures] PDF retrieved via [${source}]: ${originalPdfBuffer.length} bytes at ${resolvedPath}`);
+
+    // 3. Preserve immutable Version 1 (draft) if not already recorded
+    const existingV1 = await client.query(
+      'SELECT id FROM document_versions WHERE doc_id = $1 AND version_number = 1 LIMIT 1',
+      [doc.id]
+    );
+    if (existingV1.rows.length === 0) {
+      await client.query(
+        `INSERT INTO document_versions (doc_id, version_number, version_type, file_path, file_hash, is_final, created_by, created_at)
+         VALUES ($1, 1, 'draft', $2, $3, FALSE, $4, $5)`,
+        [doc.id, resolvedPath, doc.file_hash, doc.generated_by, doc.generated_at || timestamp]
+      );
+      console.log(`[signatures] Preserved immutable draft Version 1 for doc #${doc.id}`);
+    }
+
+    // Determine next version number safely
+    const maxVerRes = await client.query(
+      'SELECT COALESCE(MAX(version_number), 1) AS max_ver FROM document_versions WHERE doc_id = $1',
+      [doc.id]
+    );
+    const nextVersionNumber = Number(maxVerRes.rows[0]?.max_ver || 1) + 1;
+
+    // 4. Authenticate & load approver's individual Root-CA-signed X.509 certificate + private key
+    const approverCert = await getOrCreateApproverCertificate(approver);
+    if (!approverCert || !approverCert.p12Buffer || !approverCert.passphrase) {
+      throw new Error(`Signing credentials unavailable for approver ${approver.full_name} (ID: ${approver.id}).`);
+    }
+    if (Number(approverCert.isRevoked) === 1 || new Date(approverCert.validTo) <= new Date()) {
+      throw new Error('Approver signing certificate is revoked or expired.');
+    }
+    console.log(`[signatures] Approver certificate ready. Serial: ${approverCert.serialNumber}`);
+
+    // 5. Generate unique, collision-resistant verification code on backend BEFORE visual embedding
+    const verificationCode = await generateUniqueVerificationCode(client);
+
+    const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
+    const pieces = { ...(meta.renderPieces || {}) };
+    const visualSignatureText = `Cryptographically Signed by ${approver.full_name} [Serial: ${approverCert.serialNumber}]`;
+    pieces.visualSignatureText = visualSignatureText;
+    pieces.approverName = approver.full_name;
+    pieces.approvedAt = timestamp.toISOString();
+    pieces.verificationCode = verificationCode;
+
+    const approverRoleFormatted = approver.role
+      ? approver.role.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())
+      : 'Authorized Approver';
+
+    // 5b. Transition PDF watermark DRAFT -> FINAL and embed selectable approval footer + QR BEFORE cryptographic signing
+    let pdfBufferToSign = originalPdfBuffer;
+    let renderedHtmlFooter = false;
+    if (pieces && (pieces.headerHtml || pieces.bodyHtml)) {
+      const approvalFooterHtml = await buildApprovalFooterWithQrHtml({
+        approverName: approver.full_name,
+        verificationCode,
+        verifyBaseUrl: CLIENT_URL,
+      });
+      const finalHtml = assembleDocumentHtml({
+        headerHtml: pieces.headerHtml || '',
+        bodyHtml: pieces.bodyHtml || '',
+        footerHtml: pieces.footerHtml || '',
+        generatedDateHtml: pieces.generatedDateHtml || '',
+        tamperProofFooterHtml: approvalFooterHtml,
+        deliveryVerificationQrHtml: '',
+        watermarkText: 'FINAL',
+        signatureHtml: '',
+      });
+      pdfBufferToSign = await htmlToPdfBuffer(finalHtml);
+      renderedHtmlFooter = true;
+      console.log(`[signatures] Re-rendered clean FINAL-watermarked PDF with QR footer (${pdfBufferToSign.length} bytes) prior to signing.`);
+    } else {
+      pdfBufferToSign = await stampFinalWatermarkFallback(originalPdfBuffer);
+      console.log(`[signatures] Stamped FINAL watermark fallback onto PDF (${pdfBufferToSign.length} bytes) prior to signing.`);
+    }
+
+    // 6. Signal Digital Signature Processing in real time BEFORE running CMS/PKCS#7 signing
+    await recordDocMilestone(doc.id, {
+      actionName: 'DIGITAL_SIGNATURE_PROCESSING',
+      changedBy: approver.id,
+      userFacingMessage: 'Cryptographic RSA-2048 / X.509 signing in progress.',
+      once: false,
+    });
+
+    // Generate and embed real PKCS#7 / CMS signature (if HTML footer was already rendered, keep PDF widget invisible)
+    console.log(`[signatures] Cryptographically signing PDF (${pdfBufferToSign.length} bytes) [Code: ${verificationCode}]...`);
+    const signResult = await signPdfDocument({
+      pdfBuffer: pdfBufferToSign,
+      approverCert,
+      signerName: approver.full_name,
+      approverRole: approverRoleFormatted,
+      signingTime: timestamp,
+      verificationCode,
+      publicVerifyUrl: `${CLIENT_URL}/verify/${encodeURIComponent(verificationCode)}`,
+      enableVisibleSignature: !renderedHtmlFooter,
+      reason: 'Formal Document Approval and Cryptographic Authentication',
+      location: 'Document Automation System (DAS)',
+      contactInfo: approver.email || approverCert.issuerDn,
+    });
+
+    const signedPdfBuffer = signResult.signedPdfBuffer;
+    const newHash = signResult.fileHash;
+
+    // 7. Mandatory Independent Post-Signing Verification BEFORE storage/finalization
+    console.log('[signatures] Running mandatory cryptographic verification on newly signed PDF...');
+    const postSignCheck = await verifyPdfSignature(signedPdfBuffer);
+    if (
+      !postSignCheck ||
+      !postSignCheck.verified ||
+      postSignCheck.tampered ||
+      !postSignCheck.signatureMathValid ||
+      !postSignCheck.integrityValid ||
+      !postSignCheck.certificateValid ||
+      postSignCheck.status !== 'VALID'
+    ) {
+      throw new Error(`Signature verification failed prior to finalization: ${postSignCheck?.message || postSignCheck?.status || 'Invalid signature'}`);
+    }
+    console.log('[signatures] ✓ Signature verified cleanly (math, ByteRange integrity, X.509 CA chain, unrevoked).');
+
+    // 8. Atomic signed PDF write + disk integrity readback check (never overwrite draft v1)
+    const fileDir = path.dirname(resolvedPath);
+    if (!fs.existsSync(fileDir)) {
+      fs.mkdirSync(fileDir, { recursive: true });
+    }
+    const parsedPath = path.parse(resolvedPath);
+    const cleanBase = parsedPath.name.replace(/(-signed|-final-\d+)$/, '');
+    const signedFileName = `${cleanBase}-final-${Date.now()}${parsedPath.ext || '.pdf'}`;
+    signedFilePath = path.join(fileDir, signedFileName);
+
+    fs.writeFileSync(signedFilePath, signedPdfBuffer);
+    createdSignedFile = true;
+
+    const diskBytes = fs.readFileSync(signedFilePath);
+    const diskHash = sha256(diskBytes);
+    if (diskHash !== newHash) {
+      throw new Error('Signed PDF storage integrity verification failed (disk SHA-256 mismatch).');
+    }
+    console.log(`[signatures] Signed FINAL PDF persisted & verified on disk: ${signedFilePath}`);
+
+    // 9. Compute canonical HMAC-SHA256 over finalization metadata (secret stays strictly on backend)
+    const finalizedIso = timestamp.toISOString();
+    const cryptoHmac = computeSignatureHmac(newHash, finalizedIso);
+    const finalizationHmac = computeFinalizationHmac({
+      docId: doc.id,
+      docUuid: doc.doc_uuid,
+      versionNumber: nextVersionNumber,
+      verificationCode,
+      fileHash: newHash,
+      approverId: approver.id,
+      approverName: approver.full_name,
+      certSerial: signResult.serialNumber,
+      status: 'final',
+      finalizedAtIso: finalizedIso,
+    });
+
+    // 10. Persist finalized document version (Version 2+), signature ledger, and transition doc -> FINAL
+    const verInsert = await client.query(
+      `INSERT INTO document_versions
+         (doc_id, version_number, version_type, file_path, file_hash, verification_code, is_final, hmac_signature, created_by, created_at)
+       VALUES ($1, $2, 'final', $3, $4, $5, TRUE, $6, $7, $8)
+       RETURNING id`,
+      [doc.id, nextVersionNumber, signedFilePath, newHash, verificationCode, finalizationHmac, approver.id, timestamp]
+    );
+    const docVersionId = verInsert.rows[0]?.id || null;
+
+    const byteRangeStr = signResult.byteRange ? signResult.byteRange.join(', ') : null;
+    await client.query(
+      `INSERT INTO digital_signatures (
+         doc_id, signer_id, signature_timestamp, crypto_hmac, visual_signature_text,
+         signature_algorithm, digest_algorithm, certificate_serial, certificate_issuer,
+         certificate_subject, cert_valid_from, cert_valid_to, verification_status,
+         document_version_id, signature_hash, byte_range
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8, $9,
+         $10, $11, $12, 'VALID',
+         $13, $14, $15
+       )`,
+      [
+        doc.id,
+        approver.id,
+        timestamp,
+        cryptoHmac,
+        visualSignatureText,
+        signResult.signatureAlgorithm,
+        signResult.digestAlgorithm,
+        signResult.serialNumber,
+        signResult.issuerDn,
+        signResult.subjectDn,
+        signResult.validFrom,
+        signResult.validTo,
+        docVersionId,
+        newHash,
+        byteRangeStr,
+      ]
+    );
+
+    const updatedMetadata = {
+      ...meta,
+      renderPieces: pieces,
+      signedAt: finalizedIso,
+      finalizedAt: finalizedIso,
+      verificationCode,
+      finalizedVersionNumber: nextVersionNumber,
+      cryptoSignature: {
+        serialNumber: signResult.serialNumber,
+        signerName: approver.full_name,
+        signerRole: approverRoleFormatted,
+        signerEmail: approver.email,
+        algorithm: signResult.signatureAlgorithm,
+        signedAt: finalizedIso,
+        issuer: signResult.issuerDn,
+        status: 'VALID',
+        verificationCode,
+      },
+    };
+
+    await client.query(
+      `UPDATE generated_docs
+       SET status = 'final',
+           file_path = $1,
+           file_hash = $2,
+           signed_at = $3,
+           signed_by = $4,
+           verification_code = $5,
+           finalized_at = $6,
+           finalized_by = $7,
+           finalized_version_id = $8,
+           finalization_hmac = $9,
+           is_locked = TRUE,
+           metadata = $10,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $11`,
+      [
+        signedFilePath,
+        newHash,
+        timestamp,
+        approver.id,
+        verificationCode,
+        timestamp,
+        approver.id,
+        docVersionId,
+        finalizationHmac,
+        JSON.stringify(updatedMetadata),
+        doc.id,
+      ]
+    );
+
+    await client.query(
+      'UPDATE signature_requests SET status = $1, approved_at = $2 WHERE id = $3',
+      ['approved', timestamp, lockedSigReq.id]
+    );
+
+    await client.query(
+      "UPDATE document_requests SET status = 'Approved', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = $1",
+      [doc.id]
+    ).catch(() => {});
+
+    await client.query('COMMIT');
+    inTransaction = false;
+
+    // Record authoritative post-commit approval, signature applied/verified, and ready-for-delivery milestones
+    await recordDocMilestone(doc.id, {
+      actionName: 'DOCUMENT_APPROVED',
+      toStatus: 'Approved',
+      changedBy: approver.id,
+      userFacingMessage: `Document formally approved by ${approver.full_name}.`,
+    });
+    await recordDocMilestone(doc.id, {
+      actionName: 'DIGITAL_SIGNATURE_APPLIED',
+      toStatus: 'Approved',
+      changedBy: approver.id,
+      userFacingMessage: 'RSA-2048 / SHA-256 / PKCS#7 digital signature applied.',
+    });
+    await recordDocMilestone(doc.id, {
+      actionName: 'DIGITAL_SIGNATURE_VERIFIED',
+      toStatus: 'Approved',
+      changedBy: approver.id,
+      userFacingMessage: 'Cryptographic digital signature and certificate chain verified.',
+    });
+    await recordDocMilestone(doc.id, {
+      actionName: 'READY_FOR_DELIVERY',
+      toStatus: 'Approved',
+      changedBy: approver.id,
+      userFacingMessage: 'Finalized document is ready for recipient delivery.',
+    });
+
+    // 11. Record dedicated audit events & send notifications post-commit
+    await recordAudit({
+      userId: approver.id,
+      docId: doc.id,
+      action: 'CRYPTO_SIGN',
+      details: {
+        signatureRequestId: lockedSigReq.id,
+        certificateSerial: signResult.serialNumber,
+        algorithm: signResult.signatureAlgorithm,
+        sha256: newHash,
+        byteRange: signResult.byteRange,
+      },
+      req,
+    });
+    await recordAudit({
+      userId: approver.id,
+      docId: doc.id,
+      action: 'FINALIZE_DOCUMENT',
+      details: {
+        fromStatus: doc.status,
+        toStatus: 'final',
+        verificationCode,
+        versionNumber: nextVersionNumber,
+        docVersionId,
+      },
+      req,
+    });
+
+    try {
+      const [generatorRows] = await pool.query('SELECT email, full_name FROM users WHERE id = $1', [doc.generated_by]);
+      if (generatorRows.length > 0) {
+        const generator = generatorRows[0];
+        const { subject, html } = templates.docSigned({
+          generatorName: generator.full_name,
+          docId: doc.doc_uuid,
+          reviewUrl: buildDocNotifyUrl(doc.id),
+          verificationCode,
+        });
+        await sendMail({ to: generator.email, subject, html });
+      }
+    } catch (mailErr) {
+      console.warn('[signatures] Generator notification email warning (doc finalized cleanly):', mailErr.message);
+    }
+
+    // 12. Send simplified approval email with opaque expiring link to the intended recipient (strictly idempotent)
+    try {
+      const [reqRows] = await pool.query(
+        `SELECT dr.id AS request_id, dr.request_number, dr.user_id,
+                COALESCE(u.email, dr.requester_email) AS recipient_email,
+                COALESCE(u.full_name, dr.requester_name) AS recipient_name
+         FROM document_requests dr
+         LEFT JOIN users u ON u.id = dr.user_id
+         WHERE dr.generated_doc_id = $1 AND dr.deleted_at IS NULL
+         ORDER BY dr.id DESC LIMIT 1`,
+        [doc.id]
+      );
+      const linkedReq = reqRows[0] || null;
+      let recipientUserId = linkedReq?.user_id || doc.recipient_id || null;
+      let recipientEmail = linkedReq?.recipient_email || doc.recipient_email || null;
+      let recipientName = linkedReq?.recipient_name || doc.recipient_name || null;
+
+      if (!recipientEmail && recipientUserId) {
+        const [recUserRows] = await pool.query('SELECT email, full_name FROM users WHERE id = $1 LIMIT 1', [recipientUserId]);
+        if (recUserRows.length > 0) {
+          recipientEmail = recUserRows[0].email;
+          recipientName = recipientName || recUserRows[0].full_name;
+        }
+      }
+
+      if (recipientEmail && Number(recipientUserId) !== Number(approver.id)) {
+        const rawViewToken = crypto.randomBytes(32).toString('base64url');
+        const tokenHash = sha256(Buffer.from(rawViewToken, 'utf8'));
+        const tokenExpiry = new Date(Date.now() + 72 * 60 * 60 * 1000); // 72 hours
+
+        // Atomic idempotency guard: prevent duplicate approval emails on retried calls
+        const claimRes = await pool.query(
+          `UPDATE generated_docs
+           SET approval_view_token_hash = $1,
+               approval_view_token_expiry = $2,
+               approval_email_sent_at = CURRENT_TIMESTAMP
+           WHERE id = $3 AND approval_email_sent_at IS NULL
+           RETURNING id`,
+          [tokenHash, tokenExpiry, doc.id]
+        );
+        const claimedRows = Array.isArray(claimRes[0]) ? claimRes[0] : (claimRes.rows || []);
+        if (claimedRows.length > 0) {
+          const viewUrl = `${CLIENT_URL}/approved-document/${encodeURIComponent(rawViewToken)}`;
+          const { subject, html } = templates.recipientApprovedDocument({
+            recipientName: recipientName || 'Recipient',
+            viewUrl,
+          });
+          const mailResult = await sendMail({ to: recipientEmail, subject, html });
+          if (!mailResult || !mailResult.success) {
+            // Reset guard on delivery failure so a genuine retry can succeed without duplicates
+            await pool.query(
+              'UPDATE generated_docs SET approval_email_sent_at = NULL WHERE id = $1',
+              [doc.id]
+            ).catch(() => {});
+            console.warn('[signatures] Recipient approval email send warning:', mailResult?.error || 'sendMail failed');
+          }
+        }
+      }
+
+      // Create recipient in-app notification if linked to a registered user request
+      if (recipientUserId && linkedReq?.request_id) {
+        const approvalNotifMsg = `Your document for request ${linkedReq.request_number} has been approved and is ready for delivery.`;
+        const approvalNotifLink = `/my-requests/${linkedReq.request_id}`;
+        const [insNotif] = await pool.query(
+          `INSERT INTO notifications (user_id, message, request_id, sender_id, link, is_read, created_at)
+           VALUES ($1, $2, $3, $4, $5, FALSE, CURRENT_TIMESTAMP)`,
+          [
+            recipientUserId,
+            approvalNotifMsg,
+            linkedReq.request_id,
+            approver.id,
+            approvalNotifLink,
+          ]
+        ).catch(() => [[]]);
+        const notifId = insNotif?.insertId || null;
+        publishNotificationEvent(recipientUserId, {
+          id: notifId,
+          notification_key: notifId ? `notification-${notifId}` : null,
+          notification_type: 'request_alert',
+          user_id: recipientUserId,
+          message: approvalNotifMsg,
+          request_id: linkedReq.request_id,
+          sender_id: approver.id,
+          link: approvalNotifLink,
+          target_url: approvalNotifLink,
+          is_read: false,
+          created_at: new Date().toISOString(),
+        });
+      }
+    } catch (recMailErr) {
+      console.warn('[signatures] Recipient approval email/notification warning:', recMailErr.message);
+    }
+
+    triggerRealtimeProgressSync(doc.id);
+    console.log(`[signatures] ✓ Document ${doc.doc_uuid} signed, verified, and finalized [status=final, code=${verificationCode}]`);
+
+    return {
+      ok: true,
+      docId: doc.id,
+      status: 'final',
+      verificationCode,
+      approverId: approver.id,
+      signedAt: finalizedIso,
+      hmac: cryptoHmac,
+      finalizationHmac,
+      serialNumber: signResult.serialNumber,
+      algorithm: signResult.signatureAlgorithm,
+    };
+  } catch (err) {
+    if (inTransaction) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    if (createdSignedFile && signedFilePath && fs.existsSync(signedFilePath)) {
+      try {
+        fs.unlinkSync(signedFilePath);
+      } catch { /* ignore cleanup failure */ }
+    }
+    await recordDocMilestone(sigReq.doc_id, {
+      actionName: 'DIGITAL_SIGNATURE_FAILED',
+      changedBy: sigReq.approver_id,
+      userFacingMessage: `Digital signature failed: ${err.message}`,
+      once: false,
+    });
+    throw err;
+  } finally {
+    client.release();
+    activeSigningLocks.delete(lockKey);
   }
-  fs.writeFileSync(doc.file_path, pdfBuffer); // overwrite in place — same doc, now approved
-
-  const cryptoHmac = computeSignatureHmac(newHash, timestamp.toISOString()); // FR-024
-
-  await pool.query(
-    `INSERT INTO digital_signatures (doc_id, signer_id, signature_timestamp, crypto_hmac, visual_signature_text)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [doc.id, approver.id, timestamp, cryptoHmac, visualSignatureText]
-  );
-
-  await pool.query('UPDATE generated_docs SET status = $1, file_hash = $2, metadata = $3 WHERE id = $4', [
-    'signed', newHash, JSON.stringify({ ...meta, renderPieces: pieces, signedAt: timestamp.toISOString() }), doc.id,
-  ]);
-  await pool.query('UPDATE signature_requests SET status = $1, approved_at = $2 WHERE id = $3', ['approved', timestamp, sigReq.id]);
-  await pool.query("UPDATE document_requests SET status = 'Approved', updated_at = CURRENT_TIMESTAMP WHERE generated_doc_id = ?", [doc.id]).catch(() => {});
-
-  const [generatorRows] = await pool.query('SELECT email, full_name FROM users WHERE id = $1', [doc.generated_by]);
-  if (generatorRows.length === 0) {
-    throw new Error('Generator not found');
-  }
-  const generator = generatorRows[0];
-  
-  const { subject, html } = templates.docSigned({
-    generatorName: generator.full_name,
-    docId: doc.doc_uuid,
-    reviewUrl: buildDocNotifyUrl(doc.id),
-  });
-  
-  // Requirement 1: Approver role is to approve/reject only and send the link to generator.
-  // The approver must NOT send the PDF document attachment.
-  await sendMail({
-    to: generator.email,
-    subject,
-    html,
-  });
-
-  console.log(`[signatures] Document ${doc.doc_uuid} approved by ${approver.full_name} and review link sent to generator`);
-
-  return {
-    ok: true,
-    docId: doc.id,
-    approverId: approver.id,
-    signedAt: timestamp.toISOString(),
-    hmac: cryptoHmac,
-  };
 }
 
 /**
@@ -676,7 +1206,7 @@ async function applyApproval(sigReq) {
  * (POST /api/signatures/:id/approve) — validates the OTP code passed in the request
  * body against the stored hash, then applies the signature via applyApproval.
  */
-async function runApproval({ sigReq, otpCode }) {
+async function runApproval({ sigReq, otpCode, req = null }) {
   if (sigReq.status !== 'pending') {
     return { ok: false, status: 409, message: `Request already ${sigReq.status}.` };
   }
@@ -699,7 +1229,7 @@ async function runApproval({ sigReq, otpCode }) {
     return { ok: false, status: 401, message: `Incorrect OTP. ${MAX_OTP_ATTEMPTS - attempts} attempt(s) remaining.` };
   }
 
-  return applyApproval(sigReq);
+  return applyApproval(sigReq, req);
 }
 
 /**
@@ -710,7 +1240,7 @@ async function runApproval({ sigReq, otpCode }) {
  * not ask for the OTP a second time. Still re-checks status/lockout, and — belt and
  * braces — refuses if otp_verified_at was never actually set.
  */
-async function runApprovalPreVerified(sigReq) {
+async function runApprovalPreVerified(sigReq, req = null) {
   if (sigReq.status !== 'pending') {
     return { ok: false, status: 409, message: `Request already ${sigReq.status}.` };
   }
@@ -721,7 +1251,7 @@ async function runApprovalPreVerified(sigReq) {
     return { ok: false, status: 403, message: 'Verify the OTP and open the document before approving it.' };
   }
 
-  return applyApproval(sigReq);
+  return applyApproval(sigReq, req);
 }
 
 /**
@@ -747,17 +1277,22 @@ async function approveSignature(req, res) {
       return res.status(403).json({ success: false, message: 'This request is not assigned to you.' });
     }
 
-    const result = await runApproval({ sigReq, otpCode: otp_code });
+    const result = await runApproval({ sigReq, otpCode: otp_code, req });
     if (!result.ok) {
       return res.status(result.status).json({ success: false, message: result.message });
     }
 
-    await recordAudit({ userId: req.user.id, docId: result.docId, action: 'SIGN', details: { event: 'approved', hmac: result.hmac }, req });
+    await recordAudit({ userId: req.user.id, docId: result.docId, action: 'SIGN', details: { event: 'approved', hmac: result.hmac, verificationCode: result.verificationCode }, req });
 
     return res.status(200).json({
       success: true,
-      message: 'Document approved and digitally signed.',
-      data: { docId: result.docId, status: 'signed', signedAt: result.signedAt },
+      message: 'Document approved, cryptographically signed, verified, and finalized.',
+      data: {
+        docId: result.docId,
+        status: result.status || 'final',
+        verificationCode: result.verificationCode,
+        signedAt: result.signedAt,
+      },
     });
   } catch (err) {
     console.error('[signatures] approve error:', err);
@@ -798,7 +1333,7 @@ async function approveSignatureByToken(req, res) {
 
     // Identity already confirmed by OTP before the document was revealed (see
     // verifyOtpForReviewToken) — no second OTP prompt at the approve step.
-    const result = await runApprovalPreVerified(activeSigReq);
+    const result = await runApprovalPreVerified(activeSigReq, req);
     if (!result.ok) {
       return res.status(result.status).json({ success: false, message: result.message });
     }
@@ -807,14 +1342,19 @@ async function approveSignatureByToken(req, res) {
       userId: result.approverId,
       docId: result.docId,
       action: 'SIGN',
-      details: { event: 'approved', hmac: result.hmac, via: 'public_review_link' },
+      details: { event: 'approved', hmac: result.hmac, verificationCode: result.verificationCode, via: 'public_review_link' },
       req,
     });
 
     return res.status(200).json({
       success: true,
-      message: 'Document approved and digitally signed.',
-      data: { docId: result.docId, status: 'signed', signedAt: result.signedAt },
+      message: 'Document approved, cryptographically signed, verified, and finalized.',
+      data: {
+        docId: result.docId,
+        status: result.status || 'final',
+        verificationCode: result.verificationCode,
+        signedAt: result.signedAt,
+      },
     });
   } catch (err) {
     console.error('[signatures] approveByToken error:', err);
@@ -1085,6 +1625,13 @@ async function runRejection({ sigReq, reason, recipientIds }) {
       await sendMail({ to: target.email, subject: adminMail.subject, html: adminMail.html });
     }
   }
+
+  await recordDocMilestone(sigReq.doc_id, {
+    actionName: 'APPROVAL_REJECTED',
+    changedBy: sigReq.approver_id,
+    userFacingMessage: `Approver rejected signature and requested revision: ${reason.trim()}`,
+    once: false,
+  });
 
   return {
     ok: true,
@@ -1426,6 +1973,260 @@ async function checkReminders() {
   }
 }
 
+/**
+ * Shared loader + authorization + live independent PDF verification for View Signatures.
+ */
+async function buildSignatureDetailsPayload(docIdParam, req, { recordHistory = false, source = 'INTERNAL' } = {}) {
+  const docId = parseInt(docIdParam, 10);
+  if (!docId || Number.isNaN(docId)) {
+    return { ok: false, status: 400, message: 'Valid document ID is required.' };
+  }
+
+  const [rows] = await pool.query(
+    `SELECT gd.id, gd.doc_uuid, gd.generated_by, gd.status, gd.file_path, gd.file_hash,
+            gd.verification_code, gd.finalized_at, gd.finalized_version_id, gd.finalization_hmac,
+            gd.is_locked, gd.revoked_at, gd.revocation_reason,
+            gd.deleted_at, gd.generated_at, gd.recipient_name, gd.record_identifier,
+            t.name AS template_name, t.category AS template_category,
+            dv.id AS final_version_id, dv.version_number AS final_version_number,
+            dv.version_type AS final_version_type, dv.is_final AS final_is_final,
+            dv.file_path AS final_file_path,
+            dv.file_hash AS final_file_hash, dv.hmac_signature AS final_hmac, dv.created_at AS final_created_at,
+            ds.id AS digital_sig_id, ds.signer_id, ds.signature_timestamp, ds.signature_algorithm,
+            ds.digest_algorithm, ds.certificate_serial, ds.certificate_issuer, ds.certificate_subject,
+            ds.cert_valid_from, ds.cert_valid_to, ds.signature_format, ds.byte_range,
+            u.full_name AS signer_name, u.role AS signer_role, u.email AS signer_email
+     FROM generated_docs gd
+     LEFT JOIN templates t ON t.id = gd.template_id
+     LEFT JOIN LATERAL (
+       SELECT dv2.* FROM document_versions dv2
+       WHERE dv2.doc_id = gd.id AND dv2.is_final = TRUE
+       ORDER BY dv2.version_number DESC, dv2.id DESC LIMIT 1
+     ) dv ON true
+     LEFT JOIN LATERAL (
+       SELECT ds2.* FROM digital_signatures ds2
+       WHERE ds2.doc_id = gd.id
+       ORDER BY ds2.id DESC LIMIT 1
+     ) ds ON true
+     LEFT JOIN users u ON u.id = ds.signer_id
+     WHERE gd.id = $1 LIMIT 1`,
+    [docId]
+  );
+
+  const row = rows[0];
+  if (!row || row.deleted_at) {
+    return { ok: false, status: 404, message: 'Document not found.' };
+  }
+
+  const isAdmin = req.user.role === 'super_admin' || req.user.role === 'system_admin';
+  const isOwner = Number(row.generated_by) === Number(req.user.id);
+  const isSigner = row.signer_id && Number(row.signer_id) === Number(req.user.id);
+  let isAssignedApprover = false;
+  if (!isAdmin && !isOwner && !isSigner) {
+    const [srCheck] = await pool.query(
+      'SELECT 1 FROM signature_requests WHERE doc_id = $1 AND approver_id = $2 LIMIT 1',
+      [row.id, req.user.id]
+    );
+    isAssignedApprover = srCheck.length > 0;
+  }
+
+  if (!isAdmin && !isOwner && !isSigner && !isAssignedApprover) {
+    return { ok: false, status: 403, message: 'You are not authorized to inspect signatures for this document.' };
+  }
+
+  // Always verify directly against the actual PDF bytes on disk
+  const evalResult = await evaluateIndependentVerification(row);
+  const cr = evalResult.cryptoResult;
+  const rootCaInfo = await getPublicRootCaInfo().catch(() => null);
+
+  if (recordHistory) {
+    if (row.digital_sig_id) {
+      await pool.query(
+        `UPDATE digital_signatures
+         SET signature_integrity_status = $1,
+             certificate_trust_status = $2,
+             authenticity_status = $3,
+             last_verified_at = CURRENT_TIMESTAMP
+         WHERE id = $4`,
+        [evalResult.signatureIntegrity, evalResult.certificateTrust, evalResult.documentAuthenticity, row.digital_sig_id]
+      ).catch(() => {});
+    }
+
+    await pool.query(
+      `INSERT INTO document_verifications
+         (doc_id, verification_code, verified_by_user_id, verification_source,
+          signature_integrity, certificate_trust, document_workflow, document_authenticity,
+          details_json, ip_address)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        row.id,
+        row.verification_code || null,
+        req.user?.id || null,
+        source,
+        evalResult.signatureIntegrity,
+        evalResult.certificateTrust,
+        evalResult.documentWorkflow,
+        evalResult.documentAuthenticity,
+        JSON.stringify({
+          sha256Match: evalResult.sha256Match,
+          hmacAuthenticated: evalResult.hmacCheck.checked ? evalResult.hmacCheck.valid : null,
+          byteRangeValid: Boolean(cr?.integrityValid),
+          cmsSignatureValid: Boolean(cr?.signatureMathValid),
+          certificateChainValid: Boolean(cr?.certificateValid),
+          reason: evalResult.reason,
+        }),
+        req.ip || null,
+      ]
+    ).catch(() => {});
+  }
+
+  const [historyRows] = await pool.query(
+    `SELECT dv.id, dv.verification_source, dv.signature_integrity, dv.certificate_trust,
+            dv.document_workflow, dv.document_authenticity, dv.verified_at,
+            u.full_name AS verified_by_name
+     FROM document_verifications dv
+     LEFT JOIN users u ON u.id = dv.verified_by_user_id
+     WHERE dv.doc_id = $1
+     ORDER BY dv.verified_at DESC, dv.id DESC
+     LIMIT 5`,
+    [row.id]
+  ).catch(() => [[]]);
+
+  const signerName = cr?.signer?.name || row.signer_name || 'N/A';
+  const signerRole = formatRoleLabel(row.signer_role);
+  const signingDateTime = cr?.signer?.signingTime || row.signature_timestamp || row.finalized_at || null;
+  const certIssuer = cr?.signer?.issuerDn || row.certificate_issuer || rootCaInfo?.subjectDn || 'DAS Document Certification Authority';
+  const certSerial = cr?.signer?.serialNumber || row.certificate_serial || 'N/A';
+  const validFrom = cr?.signer?.validFrom || row.cert_valid_from || null;
+  const validTo = cr?.signer?.validTo || row.cert_valid_to || null;
+  const byteRangeArr = cr?.integrity?.byteRange || (row.byte_range ? String(row.byte_range).split(',').map(s => parseInt(s.trim(), 10)) : null);
+
+  return {
+    ok: true,
+    status: 200,
+    data: {
+      docUuid: row.doc_uuid,
+      documentName: row.template_name || 'Document',
+      documentType: row.template_category || row.template_name || 'Official Document',
+      verificationCode: row.verification_code || null,
+      // Section A: Signer Information
+      authorizedSigner: signerName,
+      signerRole,
+      signingDateTime,
+      signingReason: cr?.signer?.reason || 'Formal Document Approval and Cryptographic Authentication',
+      signingLocation: cr?.signer?.location || 'Document Automation System (DAS)',
+      // Section B: Certificate Information
+      certificateSubject: cr?.signer?.subjectDn || row.certificate_subject || null,
+      certificateIssuer: certIssuer,
+      certificateSerialNumber: certSerial,
+      certificateFingerprintSha256: cr?.signer?.fingerprintSha256 || null,
+      certificateValidity: {
+        validFrom,
+        validTo,
+        validAtSigningTime: cr?.signer?.validAtSigningTime ?? null,
+        currentlyValid: cr?.signer?.currentlyValid ?? null,
+      },
+      publicKeyAlgorithm: cr?.signer?.publicKeyAlgorithm || 'RSA',
+      publicKeySize: cr?.signer?.publicKeySize || 2048,
+      certificateKeyUsage: cr?.signer?.keyUsage || ['digitalSignature', 'nonRepudiation'],
+      // Section C: Cryptographic Information
+      signatureAlgorithm: cr?.signer?.algorithm || row.signature_algorithm || 'RSA-SHA256',
+      hashAlgorithm: cr?.signer?.digestAlgorithm || row.digest_algorithm || 'SHA-256',
+      signatureFormat: row.signature_format || 'adbe.pkcs7.detached (CMS / PKCS#7)',
+      pdfByteRange: byteRangeArr,
+      cmsInformation: cr?.signer?.cmsInfo || 'Detached PKCS#7 SignedData',
+      pdfSignatureField: cr?.signer?.signatureFieldName || 'Signature1',
+      // Section D: Verification Results (independent)
+      documentIntegrity: evalResult.signatureIntegrity,
+      certificateTrust: evalResult.certificateTrust,
+      documentWorkflow: evalResult.documentWorkflow,
+      documentAuthenticity: evalResult.documentAuthenticity,
+      verificationTimestamp: evalResult.verificationTimestamp,
+      verificationResultsDetail: {
+        cryptographicIntegrity: evalResult.signatureIntegrity,
+        pdfByteRangeIntegrity: cr?.hasDigitalSignature ? (cr.integrityValid ? 'VALID' : 'INVALID') : 'UNKNOWN',
+        cmsSignatureValidation: cr?.hasDigitalSignature ? (cr.signatureMathValid ? 'VALID' : 'INVALID') : 'UNKNOWN',
+        certificateChain: cr?.hasDigitalSignature ? (cr.certificateValid ? 'VALID' : 'INVALID') : 'UNKNOWN',
+        certificateTrust: evalResult.certificateTrust,
+        certificateExpiration: !cr?.hasDigitalSignature ? 'UNKNOWN' : (cr.signer?.isCertExpired ? 'EXPIRED' : 'VALID'),
+        certificateRevocation: !cr?.hasDigitalSignature ? 'UNKNOWN' : (cr.signer?.isRevoked ? 'REVOKED' : 'VALID'),
+        timestampValidation: cr?.hasTrustedTimestamp
+          ? (cr.timestampSource === 'RFC3161_TSA' ? 'VALID_TRUSTED_TSA' : 'INVALID_TSA_TOKEN')
+          : (signingDateTime ? 'SYSTEM_CLOCK_UNTRUSTED_TSA' : 'UNKNOWN'),
+        timestampSource: cr?.timestampSource || (signingDateTime ? 'SYSTEM_CLOCK' : 'UNKNOWN'),
+      },
+      verificationChecks: {
+        byteRangeValid: Boolean(cr?.integrityValid),
+        cmsSignatureValid: Boolean(cr?.signatureMathValid),
+        cryptographicIntegrityValid: evalResult.signatureIntegrity === 'VALID',
+        certificateChainValid: Boolean(cr?.certificateValid),
+        issuedByDasRootCa: Boolean(cr?.signer?.issuedByDasRootCa),
+        certificateExpired: evalResult.certificateTrust === 'EXPIRED',
+        certificateRevoked: evalResult.certificateTrust === 'REVOKED',
+        sha256Match: evalResult.sha256Match,
+        hmacAuthenticated: evalResult.hmacCheck.checked ? evalResult.hmacCheck.valid : null,
+        hasTimestamp: Boolean(signingDateTime),
+        hasTrustedTimestamp: Boolean(cr?.hasTrustedTimestamp && cr?.timestampSource === 'RFC3161_TSA'),
+        signaturesCount: cr?.signaturesCount || 0,
+      },
+      documentHashSha256: evalResult.computedSha256,
+      trustNotice:
+        cr?.signer?.trustSummary ||
+        'Signed under DAS Private Organizational Root CA. Standalone desktop Adobe Acrobat Reader displays Signature Unknown until the DAS Root CA certificate (/api/public/ca-certificate?download=1) is imported into Adobe Trusted Certificates.',
+      caDownloadUrl: '/api/public/ca-certificate?download=1',
+      caFingerprintSha256: rootCaInfo?.fingerprintSha256 || null,
+      reason: evalResult.reason,
+      verificationHistory: historyRows || [],
+    },
+  };
+}
+
+/** GET /api/signatures/document/:docId/details — View Signatures (live independent PDF check) */
+async function getDocumentSignatureDetails(req, res) {
+  try {
+    const result = await buildSignatureDetailsPayload(req.params.docId, req, {
+      recordHistory: true,
+      source: 'VIEW_SIGNATURES',
+    });
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, message: result.message });
+    }
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (err) {
+    console.error('[signatures] getDocumentSignatureDetails error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load signature details.' });
+  }
+}
+
+/** POST /api/signatures/document/:docId/verify — Explicit Re-Verify Signature action */
+async function verifyDocumentSignatureNow(req, res) {
+  try {
+    const result = await buildSignatureDetailsPayload(req.params.docId, req, {
+      recordHistory: true,
+      source: 'MANUAL_REVERIFY',
+    });
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, message: result.message });
+    }
+    await recordAudit({
+      userId: req.user.id,
+      docId: parseInt(req.params.docId, 10),
+      action: 'VERIFY',
+      details: {
+        source: 'view_signatures_reverify',
+        signatureIntegrity: result.data.documentIntegrity,
+        certificateTrust: result.data.certificateTrust,
+        documentAuthenticity: result.data.documentAuthenticity,
+      },
+      req,
+    }).catch(() => {});
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (err) {
+    console.error('[signatures] verifyDocumentSignatureNow error:', err);
+    return res.status(500).json({ success: false, message: 'Independent signature verification failed.' });
+  }
+}
+
 module.exports = {
   initiateSignatureRequest,
   runInitiateSignature,
@@ -1447,4 +2248,6 @@ module.exports = {
   checkReminders,
   buildDocNotifyToken,
   buildDocNotifyUrl,
+  getDocumentSignatureDetails,
+  verifyDocumentSignatureNow,
 };

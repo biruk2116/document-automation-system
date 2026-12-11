@@ -7,6 +7,7 @@ const STATUS_MAP = {
   // document lifecycle
   draft: { tone: 'slate', label: 'Draft' },
   pending: { tone: 'amber', label: 'Pending Approval' },
+  final: { tone: 'green', label: 'Approved' },
   signed: { tone: 'green', label: 'Approved' },
   approved: { tone: 'green', label: 'Approved' },
   rejected: { tone: 'red', label: 'Rejected' },
