@@ -117,18 +117,8 @@ export default function VerifyDocumentPage() {
 
   return (
     <div className="min-h-screen w-screen flex flex-col bg-white dark:bg-[#0B1118] text-slate-900 dark:text-[#F1F5F9] transition-colors duration-200">
-      {/* Subtle Top-Right Sign In Link */}
-      <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 pt-4 flex justify-end">
-        <Link
-          to="/login"
-          className="inline-flex items-center justify-center h-8 px-3.5 rounded-lg border border-slate-200 dark:border-[#2B3B52] bg-white dark:bg-[#151E2B] hover:bg-slate-50 dark:hover:bg-[#1D2A3B] text-xs font-semibold text-[#0856C3] dark:text-[#60A5FA] transition-colors no-underline"
-        >
-          Sign In
-        </Link>
-      </div>
-
       {/* Centered Logo + Title + Single Verification Card (matching DAS auth layout) */}
-      <main className="flex-1 flex flex-col justify-center items-center px-4 pb-12 pt-4">
+      <main className="flex-1 flex flex-col justify-center items-center px-4 py-12">
         <div className="w-full max-w-md flex flex-col items-center text-center">
           <img
             src={brandLogo}
