@@ -7,6 +7,7 @@
    Clean, institutional, compact enterprise surface.
    ============================================================ */
 :root {
+  color-scheme: light;
   /* Surfaces — Full White Light Mode */
   --bg-base:          #FFFFFF;
   --bg-surface:       #FFFFFF;
@@ -80,6 +81,7 @@
    Matching the second reference image (Meditech Dark Dashboard)
    ============================================================ */
 .dark {
+  color-scheme: dark;
   /* Surfaces — Second Image Dark Dashboard Palette */
   --bg-base:          #0B1118;
   --bg-surface:       #151E2B;
