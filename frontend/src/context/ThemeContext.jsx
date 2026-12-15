@@ -7,41 +7,21 @@ const ThemeContext = createContext({
 });
 
 export function ThemeProvider({ children }) {
-  const [isDark, setIsDark] = useState(() => {
-    try {
-      const saved = localStorage.getItem('doc-automation-theme');
-      if (saved === 'dark') return true;
-      if (saved === 'light') return false;
-    } catch { /* ignore */ }
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
-  });
+  // Always open in Light Mode regardless of OS/browser theme or prior saved state
+  const [isDark, setIsDark] = useState(false);
 
   useEffect(() => {
     if (isDark) {
       document.documentElement.classList.add('dark');
+      document.documentElement.style.colorScheme = 'dark';
     } else {
       document.documentElement.classList.remove('dark');
+      document.documentElement.style.colorScheme = 'light';
     }
     try {
       localStorage.setItem('doc-automation-theme', isDark ? 'dark' : 'light');
     } catch { /* ignore */ }
   }, [isDark]);
-
-  useEffect(() => {
-    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
-    if (!mq) return;
-    const handler = (e) => {
-      try {
-        if (!localStorage.getItem('doc-automation-theme')) {
-          setIsDark(e.matches);
-        }
-      } catch {
-        setIsDark(e.matches);
-      }
-    };
-    mq.addEventListener('change', handler);
-    return () => mq.removeEventListener('change', handler);
-  }, []);
 
   const toggleTheme = () => setIsDark((prev) => !prev);
   const setTheme = (val) => setIsDark(!!val);
