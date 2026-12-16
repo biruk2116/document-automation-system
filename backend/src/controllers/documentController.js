@@ -165,6 +165,7 @@ async function regenerateDocument(doc) {
     watermarkText: resolveWatermarkForStatus(doc.status, template.watermark_text),
     signatureHtml,
     generatedDateHtml: automaticDateHtml,
+    pageOrientation: meta?.renderPieces?.pageOrientation || template.page_orientation || 'portrait',
   });
   
   const pdfBuffer = await htmlToPdfBuffer(fullHtml);
@@ -443,6 +444,7 @@ async function previewDocument(req, res) {
           generation_date_ec: dataContext.generation_date_ec,
         },
         watermark_text: template.watermark_text,
+        page_orientation: template.page_orientation || 'portrait',
         header_html: cleanHeaderHtml,
         body_html: cleanBodyHtml,
         automatic_date_html: automaticDateHtml,
@@ -480,6 +482,8 @@ async function generateSingleDocument({ template, recordId, userId }) {
   const hashVerifyFooterHtml = '';
   const deliveryVerifyFooterHtml = '';
 
+  const pageOrientation = template.page_orientation === 'landscape' ? 'landscape' : 'portrait';
+
   const fullHtml = assembleDocumentHtml({
     headerHtml,
     bodyHtml,
@@ -488,6 +492,7 @@ async function generateSingleDocument({ template, recordId, userId }) {
     deliveryVerificationQrHtml: deliveryVerifyFooterHtml,
     watermarkText: resolveWatermarkForStatus('draft', template.watermark_text), // FR-017: always DRAFT at first generation
     generatedDateHtml: automaticDateHtml,
+    pageOrientation,
   });
 
   const pdfBuffer = await htmlToPdfBuffer(fullHtml);
@@ -513,7 +518,8 @@ async function generateSingleDocument({ template, recordId, userId }) {
       generatedDateHtml: automaticDateHtml,
       tamperProofFooterHtml: hashVerifyFooterHtml, 
       deliveryVerificationQrHtml: deliveryVerifyFooterHtml, 
-      watermarkText: template.watermark_text 
+      watermarkText: template.watermark_text,
+      pageOrientation,
     },
   });
 
@@ -2178,6 +2184,7 @@ async function getRejectionContext(req, res) {
           body_html: bodyHtml,
           footer_html: footerHtml,
           watermark_text: template.watermark_text,
+          page_orientation: corrected.page_orientation || template.page_orientation || 'portrait',
           data_source_table: template.data_source_table,
           data_source_connection_id: template.data_source_connection_id,
           workflow_config: template.workflow_config,
@@ -2202,6 +2209,7 @@ async function correctAndResubmitDocument(req, res) {
     header_html,
     body_html,
     footer_html,
+    page_orientation,
     record_identifier,
     resubmit_note,
     update_master_template = false,
@@ -2259,21 +2267,26 @@ async function correctAndResubmitDocument(req, res) {
     const recordId = (record_identifier && String(record_identifier).trim()) || doc.record_identifier;
     const note = resubmit_note && String(resubmit_note).trim() ? String(resubmit_note).trim() : null;
 
+    const effectiveOrientation = page_orientation !== undefined && page_orientation !== null && String(page_orientation).trim() !== ''
+      ? (String(page_orientation).trim().toLowerCase() === 'landscape' ? 'landscape' : 'portrait')
+      : (template.page_orientation || 'portrait');
+
     // Build effective template incorporating corrected sections
     const effectiveTemplate = {
       ...template,
       header_html: header_html !== undefined ? header_html : template.header_html,
       body_html: body_html !== undefined ? body_html : template.body_html,
       footer_html: footer_html !== undefined ? footer_html : template.footer_html,
+      page_orientation: effectiveOrientation,
     };
 
     // If requested by Super Admin, update master template as well
     if (update_master_template && isAdmin) {
       await pool.query(
         `UPDATE templates
-         SET header_html = ?, body_html = ?, footer_html = ?, version = version + 1, updated_at = NOW()
+         SET header_html = ?, body_html = ?, footer_html = ?, page_orientation = ?, version = version + 1, updated_at = NOW()
          WHERE id = ?`,
-        [effectiveTemplate.header_html, effectiveTemplate.body_html, effectiveTemplate.footer_html, template.id]
+        [effectiveTemplate.header_html, effectiveTemplate.body_html, effectiveTemplate.footer_html, effectiveOrientation, template.id]
       );
     }
 
@@ -2300,6 +2313,7 @@ async function correctAndResubmitDocument(req, res) {
       header_html: effectiveTemplate.header_html,
       body_html: effectiveTemplate.body_html,
       footer_html: effectiveTemplate.footer_html,
+      page_orientation: effectiveOrientation,
     };
     newMetadata.correctedBy = {
       id: req.user.id,
