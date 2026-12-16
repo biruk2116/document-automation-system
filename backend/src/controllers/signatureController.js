@@ -807,6 +807,7 @@ async function applyApproval(sigReq, req = null) {
         deliveryVerificationQrHtml: '',
         watermarkText: 'FINAL',
         signatureHtml: '',
+        pageOrientation: pieces.pageOrientation || 'portrait',
       });
       pdfBufferToSign = await htmlToPdfBuffer(finalHtml);
       renderedHtmlFooter = true;
