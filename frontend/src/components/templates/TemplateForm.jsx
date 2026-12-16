@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import RichTextEditor from './RichTextEditor';
+import TemplateViewer from './TemplateViewer';
 import { dataSourceService, externalDbService, templateService } from '../../services/templateService';
 import { useToast } from '../../hooks/useToast';
 
@@ -120,6 +121,10 @@ export default function TemplateForm({
   const [name, setName] = useState(initialData?.name || '');
   const [category, setCategory] = useState(initialData?.category || CATEGORIES[0]);
   const [description, setDescription] = useState(initialData?.description || '');
+  const [pageOrientation, setPageOrientation] = useState(
+    String(initialData?.page_orientation || 'portrait').toLowerCase() === 'landscape' ? 'landscape' : 'portrait'
+  );
+  const [showLivePreview, setShowLivePreview] = useState(false);
   const [dataSourceTable, setDataSourceTable] = useState(initialData?.data_source_table || '');
   const [dataSourceConnectionId, setDataSourceConnectionId] = useState(
     initialData?.data_source_connection_id ? String(initialData.data_source_connection_id) : INTERNAL_SOURCE
@@ -397,6 +402,7 @@ export default function TemplateForm({
         header_html: headerHtml || '',
         body_html: bodyHtml || '',
         footer_html: footerHtml || '',
+        page_orientation: pageOrientation,
         resubmit_note: resubmitNote.trim(),
         update_master_template: updateMasterTemplate,
         workflow_config: workflow.enabled ? workflow : null,
@@ -413,6 +419,7 @@ export default function TemplateForm({
       name: name.trim(),
       category,
       description: description.trim(),
+      page_orientation: pageOrientation,
       data_source_table: dataSourceTable || null,
       data_source_connection_id: isExternalSource ? Number(dataSourceConnectionId) : null,
       watermark_text: null,
@@ -577,6 +584,65 @@ export default function TemplateForm({
         </div>
       )}
 
+      <div className="tpl-orientation-bar" role="group" aria-label="Page orientation">
+        <div className="tpl-orientation-info">
+          <span className="tpl-orientation-title">Page Orientation</span>
+          <span className="tpl-orientation-dims">
+            {pageOrientation === 'landscape' ? 'A4 Landscape (297 × 210 mm)' : 'A4 Portrait (210 × 297 mm)'}
+          </span>
+        </div>
+        <div className="tpl-orientation-controls">
+          <div className="tpl-orientation-toggle">
+            <button
+              type="button"
+              className={`tpl-orientation-btn${pageOrientation === 'portrait' ? ' is-active' : ''}`}
+              aria-pressed={pageOrientation === 'portrait'}
+              onClick={() => setPageOrientation('portrait')}
+            >
+              <svg width="14" height="16" viewBox="0 0 14 18" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+                <rect x="2" y="1.5" width="10" height="15" rx="1.5" />
+              </svg>
+              <span>Portrait</span>
+              <small>210 × 297 mm</small>
+            </button>
+            <button
+              type="button"
+              className={`tpl-orientation-btn${pageOrientation === 'landscape' ? ' is-active' : ''}`}
+              aria-pressed={pageOrientation === 'landscape'}
+              onClick={() => setPageOrientation('landscape')}
+            >
+              <svg width="18" height="14" viewBox="0 0 20 14" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+                <rect x="1.5" y="2" width="17" height="10" rx="1.5" />
+              </svg>
+              <span>Landscape</span>
+              <small>297 × 210 mm</small>
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary tpl-live-preview-btn"
+            onClick={() => setShowLivePreview((prev) => !prev)}
+          >
+            {showLivePreview ? 'Hide Preview' : 'Preview Layout'}
+          </button>
+        </div>
+      </div>
+
+      {showLivePreview && (
+        <div className="tpl-live-preview-panel">
+          <TemplateViewer
+            data={{
+              template_name: name || 'Template Preview',
+              header_html: headerHtml,
+              body_html: bodyHtml,
+              footer_html: footerHtml,
+              watermark_text: null,
+              page_orientation: pageOrientation,
+            }}
+          />
+        </div>
+      )}
+
       <div className="form-field">
         <div className="rte-header-row">
           <label>Header <span className="required-mark">*</span></label>
@@ -585,12 +651,12 @@ export default function TemplateForm({
             <input type="file" accept="image/*" onChange={handleLogoUpload} disabled={uploadingLogo} style={{ display: 'none' }} />
           </label>
         </div>
-        <RichTextEditor value={headerHtml} onChange={setHeaderHtml} availableFields={fields} region="header" />
+        <RichTextEditor value={headerHtml} onChange={setHeaderHtml} availableFields={fields} region="header" orientation={pageOrientation} />
       </div>
 
       <div className="form-field">
         <label>Body <span className="required-mark">*</span></label>
-        <RichTextEditor value={bodyHtml} onChange={setBodyHtml} availableFields={fields} region="body" />
+        <RichTextEditor value={bodyHtml} onChange={setBodyHtml} availableFields={fields} region="body" orientation={pageOrientation} />
       </div>
 
       <div className="form-field">
@@ -636,6 +702,7 @@ export default function TemplateForm({
           onChange={setFooterHtml}
           availableFields={fields}
           region="footer"
+          orientation={pageOrientation}
           insertBlockRef={footerInsertRef}
         />
         {/* Locked-field indicator shown after insertion */}
