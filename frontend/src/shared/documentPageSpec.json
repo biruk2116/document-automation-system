@@ -1,9 +1,28 @@
 {
-  "_comment": "Single source of truth for the printed page dimensions and margins. Read by BOTH the on-screen preview (TemplateViewer.jsx) and the PDF generator (documentAssembler.js). Medium margins: 20 mm on every side — professional document standard. A4 page = 210 × 297 mm = 794 × 1123 px at 96 dpi.",
+  "_comment": "Single source of truth for the printed page dimensions and margins. Read by BOTH the on-screen preview (TemplateViewer.jsx / RichTextEditor.jsx) and the PDF generator (documentAssembler.js / pdfGenerator.js). Medium margins: 20 mm on every side — professional document standard. A4 Portrait = 210 × 297 mm = 794 × 1123 px at 96 dpi; A4 Landscape = 297 × 210 mm = 1123 × 794 px at 96 dpi.",
+  "defaultOrientation": "portrait",
   "pageWidthPx": 794,
   "pageHeightPx": 1123,
   "pagePaddingPx": 76,
   "pagePaddingMm": 20,
-  "paddingNote": "20 mm margin on all 4 sides — medium/standard document margin. Content width = 794 - 152 = 642 px. Content height per page = 1123 - 152 = 971 px.",
-  "mmPerPx": 0.264583
+  "paddingNote": "20 mm margin on all 4 sides — medium/standard document margin. Portrait content = 642 × 971 px. Landscape content = 971 × 642 px.",
+  "mmPerPx": 0.264583,
+  "orientations": {
+    "portrait": {
+      "label": "Portrait",
+      "widthMm": 210,
+      "heightMm": 297,
+      "dimensionsLabel": "210 × 297 mm",
+      "pageWidthPx": 794,
+      "pageHeightPx": 1123
+    },
+    "landscape": {
+      "label": "Landscape",
+      "widthMm": 297,
+      "heightMm": 210,
+      "dimensionsLabel": "297 × 210 mm",
+      "pageWidthPx": 1123,
+      "pageHeightPx": 794
+    }
+  }
 }
