@@ -313,11 +313,22 @@ function ToolBtn({ onClick, title, active, children, disabled }) {
  *  - onChange(html): fired on every edit
  *  - availableFields: [{ field_path, field_name }] for the placeholder dropdown
  *  - region: 'header' | 'body' | 'footer' (used for unique ids + placeholder button labels)
+ *  - orientation: 'portrait' | 'landscape' (A4 page dimensions from documentPageSpec.json)
  *  - insertBlockRef: React ref — when assigned a function via ref.current = fn, calling
  *    ref.current(html) programmatically inserts an HTML block at the end of the editor.
  *    Used by TemplateForm to inject the locked signature block into the footer editor.
  */
-export default function RichTextEditor({ value, onChange, availableFields = [], region = 'body', insertBlockRef }) {
+export default function RichTextEditor({ value, onChange, availableFields = [], region = 'body', orientation = 'portrait', insertBlockRef }) {
+  const normalizedOrientation = String(orientation || 'portrait').trim().toLowerCase() === 'landscape'
+    ? 'landscape'
+    : 'portrait';
+  const orientationSpec = (pageSpec.orientations && pageSpec.orientations[normalizedOrientation]) || {
+    label: normalizedOrientation === 'landscape' ? 'Landscape' : 'Portrait',
+    dimensionsLabel: normalizedOrientation === 'landscape' ? '297 × 210 mm' : '210 × 297 mm',
+    pageWidthPx: normalizedOrientation === 'landscape' ? 1123 : pageSpec.pageWidthPx,
+    pageHeightPx: normalizedOrientation === 'landscape' ? 794 : pageSpec.pageHeightPx,
+  };
+  const maxContentWidthPx = Math.max(200, orientationSpec.pageWidthPx - pageSpec.pagePaddingPx * 2);
   const editorRef = useRef(null);
   const fileInputRef = useRef(null);
   const tableMenuRef = useRef(null);
@@ -838,7 +849,7 @@ const handleImageFileSelected = (e) => {
     const wrap = getSelectedImageWrap();
     if (!wrap) return;
     const currentWidth = wrap.offsetWidth || 220;
-    const newWidth = Math.max(30, Math.min(760, Math.round(currentWidth * factor)));
+    const newWidth = Math.max(30, Math.min(maxContentWidthPx, Math.round(currentWidth * factor)));
     wrap.style.width = `${newWidth}px`;
     wrap.style.height = 'auto';
     emitChange();
@@ -1187,36 +1198,43 @@ const handleImageFileSelected = (e) => {
           edited as three separate boxes, but end up flush against each other with no
           extra vertical gap on the real page — see documentAssembler.js.)
       */}
-      <div
-        ref={editorRef}
-        className={`rte-content rte-content-${region}`}
-        style={{
-          width: `${pageSpec.pageWidthPx}px`,
-          maxWidth: '100%',
-          margin: '0 auto',
-          paddingLeft: `${pageSpec.pagePaddingPx}px`,
-          paddingRight: `${pageSpec.pagePaddingPx}px`,
-          boxSizing: 'border-box',
-          fontFamily: "'Noto Sans', 'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans Ethiopic', 'Noto Sans Hebrew', 'Noto Sans Devanagari', 'Noto Sans SC', 'Noto Sans TC', 'Noto Sans JP', 'Noto Sans KR', Arial, sans-serif",
-          // Editor content is always on white — it simulates a real PDF page
-          // (white paper) so the author can judge colours and layout accurately.
-          color: '#1a1a2e',
-          unicodeBidi: 'plaintext',
-          background: '#ffffff',
-        }}
-        contentEditable
-        suppressContentEditableWarning
-        onInput={() => {
-          emitChange();
-          updateActiveFormats();
-        }}
-        onBlur={emitChange}
-        onKeyUp={updateActiveFormats}
-        onMouseUp={updateActiveFormats}
-        onClick={updateActiveFormats}
-        onDrop={handleDrop}
-        onDragOver={handleDragOver}
-      />
+      <div className="rte-page-viewport">
+        <div className="rte-page-canvas-badge">
+          <span>A4 {orientationSpec.label}</span>
+          <span>{orientationSpec.dimensionsLabel}</span>
+        </div>
+        <div
+          ref={editorRef}
+          className={`rte-content rte-content-${region}`}
+          style={{
+            width: `${orientationSpec.pageWidthPx}px`,
+            minWidth: `${orientationSpec.pageWidthPx}px`,
+            minHeight: region === 'body' ? (normalizedOrientation === 'landscape' ? '200px' : '240px') : '90px',
+            margin: '0 auto',
+            paddingLeft: `${pageSpec.pagePaddingPx}px`,
+            paddingRight: `${pageSpec.pagePaddingPx}px`,
+            boxSizing: 'border-box',
+            fontFamily: "'Noto Sans', 'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans Ethiopic', 'Noto Sans Hebrew', 'Noto Sans Devanagari', 'Noto Sans SC', 'Noto Sans TC', 'Noto Sans JP', 'Noto Sans KR', Arial, sans-serif",
+            // Editor content is always on white — it simulates a real PDF page
+            // (white paper) so the author can judge colours and layout accurately.
+            color: '#1a1a2e',
+            unicodeBidi: 'plaintext',
+            background: '#ffffff',
+          }}
+          contentEditable
+          suppressContentEditableWarning
+          onInput={() => {
+            emitChange();
+            updateActiveFormats();
+          }}
+          onBlur={emitChange}
+          onKeyUp={updateActiveFormats}
+          onMouseUp={updateActiveFormats}
+          onClick={updateActiveFormats}
+          onDrop={handleDrop}
+          onDragOver={handleDragOver}
+        />
+      </div>
     </div>
   );
 }
