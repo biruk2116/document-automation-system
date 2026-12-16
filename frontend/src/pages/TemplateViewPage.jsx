@@ -86,6 +86,11 @@ export default function TemplateViewPage() {
             <div className="template-view-heading-meta">
               <span className="template-card-category">{structuralData.category}</span>
               <span>Version {structuralData.version}</span>
+              <span>
+                {String(structuralData.page_orientation || 'portrait').toLowerCase() === 'landscape'
+                  ? 'A4 Landscape (297 × 210 mm)'
+                  : 'A4 Portrait (210 × 297 mm)'}
+              </span>
               <span className={`status-badge status-${structuralData.status}`}>{structuralData.status}</span>
               <span>Updated {new Date(structuralData.updated_at).toLocaleString()}</span>
             </div>
