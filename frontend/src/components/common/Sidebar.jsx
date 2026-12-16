@@ -115,7 +115,7 @@ export default function Sidebar({ open, onClose }) {
               <IconSettings /> <span>System Settings</span>
             </NavLink>
             <NavLink to="/settings/external-databases" className="sidebar-link">
-              <IconExternalData /> <span>External Data Sources</span>
+              <IconExternalData /> <span>Data Sources</span>
             </NavLink>
           </>
         )}
