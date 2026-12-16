@@ -1769,6 +1769,95 @@ input::-ms-clear {
 .template-create-page-topbar { display: flex; align-items: center; margin-bottom: 4px; }
 
 /* ============================================================
+   PAGE ORIENTATION SELECTOR & LIVE PREVIEW PANEL
+   ============================================================ */
+.tpl-orientation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.tpl-orientation-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tpl-orientation-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.tpl-orientation-dims {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.tpl-orientation-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.tpl-orientation-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 3px;
+  gap: 4px;
+}
+.tpl-orientation-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.tpl-orientation-btn small {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.tpl-orientation-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.tpl-orientation-btn.is-active {
+  background: var(--brand-light);
+  color: var(--brand);
+  border-color: var(--brand);
+  font-weight: 600;
+}
+.tpl-orientation-btn.is-active small {
+  color: var(--brand);
+}
+.tpl-live-preview-btn {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+.tpl-live-preview-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  background: var(--bg-subtle);
+}
+
+/* ============================================================
    RICH TEXT EDITOR
    ============================================================ */
 .rich-text-editor {
