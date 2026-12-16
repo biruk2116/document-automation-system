@@ -81,7 +81,11 @@ function assembleDocumentHtml({
   generatedDateHtml,
   generationDateGc,
   generationDateEc,
+  pageOrientation,
 }) {
+  const normalizedOrientation = String(pageOrientation || 'portrait').trim().toLowerCase() === 'landscape'
+    ? 'landscape'
+    : 'portrait';
   // Strip editor-only elements (remove buttons, etc.) before assembling the final PDF,
   // inline storage images as base64 data URLs, and ensure auto-bidi on block tags.
   let cleanBodyRaw = stripEditorOnlyElements(bodyHtml || '');
@@ -137,6 +141,7 @@ function assembleDocumentHtml({
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="das-page-orientation" content="${normalizedOrientation}" />
 <!-- High-fidelity Google Fonts CDN for Amharic (Ethiopic), Arabic, and Chinese (Simplified & Traditional) -->
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -146,7 +151,7 @@ function assembleDocumentHtml({
 
   /* Standard Microsoft Word-style A4 paper margins on all four sides */
   @page {
-    size: A4;
+    size: A4 ${normalizedOrientation};
     margin: ${pageSpec.pagePaddingMm || 20}mm;
   }
 
