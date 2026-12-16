@@ -2266,6 +2266,8 @@ async function generatePdfForRequestCore({ dr, template, reqUser, approverId = n
     buildDeliveryVerificationQrHtml(verificationId, VERIFY_BASE_URL),
   ]);
 
+  const pageOrientation = template.page_orientation === 'landscape' ? 'landscape' : 'portrait';
+
   const fullHtml = assembleDocumentHtml({
     headerHtml,
     bodyHtml,
@@ -2274,6 +2276,7 @@ async function generatePdfForRequestCore({ dr, template, reqUser, approverId = n
     deliveryVerificationQrHtml: deliveryVerifyFooterHtml,
     watermarkText: resolveWatermarkForStatus('draft', template.watermark_text),
     generatedDateHtml: automaticDateHtml,
+    pageOrientation,
   });
 
   await recordRequestMilestoneOnce({
@@ -2321,6 +2324,7 @@ async function generatePdfForRequestCore({ dr, template, reqUser, approverId = n
       tamperProofFooterHtml: hashVerifyFooterHtml,
       deliveryVerificationQrHtml: deliveryVerifyFooterHtml,
       watermarkText: template.watermark_text,
+      pageOrientation,
     },
   });
 
