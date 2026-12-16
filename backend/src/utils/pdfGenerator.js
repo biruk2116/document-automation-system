@@ -1,6 +1,27 @@
 const puppeteer = require('puppeteer');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const pageSpec = require('../../../frontend/src/shared/documentPageSpec.json');
+
+/**
+ * Resolves the target A4 orientation ('portrait' | 'landscape') from explicit
+ * options or from the assembled HTML's <meta name="das-page-orientation"> / @page CSS.
+ */
+function detectHtmlOrientation(html, options = {}) {
+  const explicit = options && options.orientation
+    ? String(options.orientation).trim().toLowerCase()
+    : '';
+  if (explicit === 'landscape' || explicit === 'portrait') {
+    return explicit;
+  }
+  if (/<meta[^>]+name=["']das-page-orientation["'][^>]+content=["']landscape["']/i.test(html)) {
+    return 'landscape';
+  }
+  if (/@page\s*\{[^}]*size:\s*A4\s+landscape/i.test(html)) {
+    return 'landscape';
+  }
+  return 'portrait';
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -104,12 +125,19 @@ async function getBrowser() {
  * @param {string} html Complete HTML document
  * @returns {Promise<Buffer>} PDF buffer
  */
-async function htmlToPdfBuffer(html) {
+async function htmlToPdfBuffer(html, options = {}) {
   if (!html || typeof html !== 'string') {
     throw new Error(
       'htmlToPdfBuffer requires a valid HTML string.'
     );
   }
+
+  const orientation = detectHtmlOrientation(html, options);
+  const isLandscape = orientation === 'landscape';
+  const orientationSpec = (pageSpec.orientations && pageSpec.orientations[orientation]) || {
+    pageWidthPx: isLandscape ? 1123 : 794,
+    pageHeightPx: isLandscape ? 794 : 1123,
+  };
 
   const browser = await getBrowser();
 
@@ -122,11 +150,11 @@ async function htmlToPdfBuffer(html) {
     page = await browser.newPage();
 
     /*
-     * Standard A4-like viewport.
+     * A4 viewport matching the document's selected Portrait/Landscape orientation.
      */
     await page.setViewport({
-      width: 794,
-      height: 1123,
+      width: orientationSpec.pageWidthPx,
+      height: orientationSpec.pageHeightPx,
       deviceScaleFactor: 1,
     });
 
@@ -175,6 +203,7 @@ async function htmlToPdfBuffer(html) {
      */
     const pdfBuffer = await page.pdf({
       format: 'A4',
+      landscape: isLandscape,
 
       printBackground: true,
 
