@@ -458,6 +458,7 @@ async function ensureSchema() {
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS data_source_config TEXT;
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS logo_path VARCHAR(255);
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS workflow_config TEXT;
+      ALTER TABLE templates ADD COLUMN IF NOT EXISTS page_orientation VARCHAR(20) NOT NULL DEFAULT 'portrait';
       ALTER TABLE templates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;
     `);
 
