@@ -155,12 +155,69 @@ function injectClientSignature(html, userSigned) {
   return updated;
 }
 
+function computePageSlices(ghostEl, contentH) {
+  const totalHeight = Math.max(contentH, ghostEl?.scrollHeight || contentH);
+  if (!ghostEl) return [{ startY: 0, clipHeight: contentH }];
+
+  const ghostRect = ghostEl.getBoundingClientRect();
+  const units = [];
+
+  // Keep signatures together with their immediately preceding content block (e.g. "Sincerely," / "Authorized By:")
+  const sigSelectors = '.signature-block, .signature-container, .visual-signature, .rte-signature-wrap, [data-sig-field-id], [data-signature-image="true"]';
+  ghostEl.querySelectorAll(sigSelectors).forEach((el) => {
+    const r = el.getBoundingClientRect();
+    let top = Math.max(0, r.top - ghostRect.top);
+    const bottom = Math.max(top, r.bottom - ghostRect.top);
+    const prev = el.previousElementSibling;
+    if (prev && prev.tagName !== 'TABLE') {
+      const pr = prev.getBoundingClientRect();
+      const prevHeight = pr.bottom - pr.top;
+      const prevTop = Math.max(0, pr.top - ghostRect.top);
+      if (prevHeight > 0 && prevHeight <= 160 && (bottom - prevTop) <= contentH) {
+        top = prevTop;
+      }
+    }
+    if (bottom > top) units.push({ top, bottom });
+  });
+
+  // Keep uploaded images, table rows, signature tables, and footer metadata whole across pages
+  ghostEl.querySelectorAll('.rte-image-wrap, table.signature-table, table tr, .doc-footer-meta, .qr-footer-row').forEach((el) => {
+    const r = el.getBoundingClientRect();
+    const top = Math.max(0, r.top - ghostRect.top);
+    const bottom = Math.max(top, r.bottom - ghostRect.top);
+    if (bottom > top && (bottom - top) <= contentH) {
+      units.push({ top, bottom });
+    }
+  });
+
+  const slices = [];
+  let cursor = 0;
+  let guard = 0;
+  while (cursor < totalHeight && guard++ < 200) {
+    let pageEnd = Math.min(totalHeight, cursor + contentH);
+    if (pageEnd < totalHeight) {
+      let bestCut = pageEnd;
+      for (const u of units) {
+        if (u.top > cursor + 24 && u.top < bestCut && u.bottom > bestCut && (u.bottom - u.top) <= contentH) {
+          bestCut = u.top;
+        }
+      }
+      pageEnd = bestCut;
+    }
+    const clipHeight = Math.max(1, pageEnd - cursor);
+    slices.push({ startY: cursor, clipHeight });
+    cursor = pageEnd;
+  }
+
+  return slices.length > 0 ? slices : [{ startY: 0, clipHeight: contentH }];
+}
+
 export default function TemplateViewer({ data }) {
   const containerRef = useRef(null);
   const ghostRef     = useRef(null);
 
   const [containerWidth, setContainerWidth] = useState(0);
-  const [pageCount,      setPageCount]      = useState(1);
+  const [pageSlices,     setPageSlices]     = useState([{ startY: 0, clipHeight: 971 }]);
   const [userZoomDelta,  setUserZoomDelta]  = useState(0);
 
   const {
@@ -173,6 +230,8 @@ export default function TemplateViewer({ data }) {
     CONTENT_H,
   } = resolvePageDimensions(data);
 
+  const pageCount = pageSlices.length;
+
   /* ── Measure container to compute auto-fit zoom ── */
   useEffect(() => {
     const measure = () => {
@@ -184,13 +243,13 @@ export default function TemplateViewer({ data }) {
     return () => ro.disconnect();
   }, []);
 
-  /* ── Measure ghost content height to derive page count ── */
+  /* ── Measure ghost content height & atomic signature/block bounds to derive break-safe page slices ── */
   useEffect(() => {
     if (!ghostRef.current) return;
 
     const measure = () => {
-      const h = ghostRef.current?.scrollHeight || CONTENT_H;
-      setPageCount(Math.max(1, Math.ceil(h / CONTENT_H)));
+      if (!ghostRef.current) return;
+      setPageSlices(computePageSlices(ghostRef.current, CONTENT_H));
     };
     measure();
 
@@ -278,6 +337,18 @@ export default function TemplateViewer({ data }) {
       direction: rtl;
       text-align: right;
     }
+    .a4-content [align="left"], .a4-content [style*="text-align: left"], .a4-content [style*="text-align:left"] {
+      text-align: left !important;
+    }
+    .a4-content [align="center"], .a4-content [style*="text-align: center"], .a4-content [style*="text-align:center"] {
+      text-align: center !important;
+    }
+    .a4-content [align="right"], .a4-content [style*="text-align: right"], .a4-content [style*="text-align:right"] {
+      text-align: right !important;
+    }
+    .a4-content [align="justify"], .a4-content [style*="text-align: justify"], .a4-content [style*="text-align:justify"] {
+      text-align: justify !important;
+    }
     .a4-content h1 { font-size: 18pt; font-weight: 700; line-height: 1.25; margin: 14pt 0 6pt 0; color: #0f172a; }
     .a4-content h2 { font-size: 14pt; font-weight: 700; line-height: 1.3; margin: 12pt 0 5pt 0; color: #1e293b; }
     .a4-content h3 { font-size: 12pt; font-weight: 600; line-height: 1.35; margin: 10pt 0 4pt 0; color: #334155; }
@@ -336,6 +407,10 @@ export default function TemplateViewer({ data }) {
     .a4-content .document-dates strong {
       font-style: italic !important;
     }
+    .a4-content .placeholder-token { background: transparent; padding: 0; border-radius: 0; font-family: inherit; }
+    .a4-content .signature-block,
+    .a4-content .rte-signature-wrap,
+    .a4-content [data-signature-image="true"] { break-inside: avoid; page-break-inside: avoid; }
     .a4-content * { max-width: 100%; box-sizing: border-box; }
   `;
 
@@ -427,10 +502,7 @@ export default function TemplateViewer({ data }) {
           display: 'flex', flexDirection: 'column',
           alignItems: 'center', gap: PAGE_GAP * zoomFrac,
         }}>
-          {Array.from({ length: pageCount }, (_, pageIdx) => {
-            // The content slice for this page starts at pageIdx * CONTENT_H
-            const offsetY = pageIdx * CONTENT_H;
-
+          {pageSlices.map((slice, pageIdx) => {
             return (
               <div key={pageIdx} style={{ position: 'relative', flexShrink: 0 }}>
 
@@ -482,27 +554,25 @@ export default function TemplateViewer({ data }) {
 
                   {/*
                     ── Content layer ──
-                    Absolutely positioned inside the page padding area.
-                    translateY moves the full content stream up by the correct
-                    amount so only the right CONTENT_H slice is visible.
-
-                    Width is clamped to CONTENT_W (= PAGE_W - 2*PAGE_PAD).
-                    The clip is enforced by the parent's overflow:hidden.
+                    Clipped to the exact [startY, startY + clipHeight] window so atomic
+                    signatures and blocks move whole to the next page without splitting or duplicating.
                   */}
                   <div style={{
                     position: 'absolute',
                     top: PAGE_PAD,
                     left: PAGE_PAD,
                     width: CONTENT_W,
-                    // Translate upward so this page's slice is at the top
-                    transform: `translateY(-${offsetY}px)`,
-                    // Total height of the content stream
-                    height: CONTENT_H * pageCount,
+                    height: slice.clipHeight,
+                    overflow: 'hidden',
                     zIndex: 1,
                   }}>
                     <style>{contentCSS}</style>
-                    <div className="a4-content" dir="auto"
-                      dangerouslySetInnerHTML={{ __html: html }} />
+                    <div
+                      className="a4-content"
+                      dir="auto"
+                      style={{ transform: `translateY(-${slice.startY}px)` }}
+                      dangerouslySetInnerHTML={{ __html: html }}
+                    />
                   </div>
 
                 </div>
