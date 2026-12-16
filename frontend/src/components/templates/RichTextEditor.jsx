@@ -61,7 +61,11 @@ const FONT_SIZE_PX_BY_LABEL = FONT_SIZE_OPTIONS.reduce((acc, o) => ({ ...acc, [o
 /* Note: these are colors for the DOCUMENT CONTENT the user is authoring (letters,
    templates), not app UI chrome — the app's strict navy/blue/white system governs
    the interface around this editor, not the palette users write their documents in. */
-const TEXT_COLOR_SWATCHES = ['#1a1a2e', '#b91c1c', '#c2410c', '#a16207', '#166534', '#0e7490', '#1d4ed8', '#6d28d9', '#831843', '#525252', '#ffffff'];
+const TEXT_COLOR_SWATCHES = [
+  '#0f172a', '#1a1a2e', '#334155', '#64748b', '#94a3b8', '#ffffff',
+  '#b91c1c', '#dc2626', '#c2410c', '#d97706', '#a16207', '#15803d',
+  '#0f766e', '#0e7490', '#0856c3', '#1d4ed8', '#6d28d9', '#be185d',
+];
 const HIGHLIGHT_SWATCHES = ['transparent', '#fef08a', '#bbf7d0', '#bfdbfe', '#fbcfe8', '#fed7aa', '#e9d5ff', '#d1d5db'];
 
 /* ---------- small inline icon set (stroke-based, consistent 18x18 grid) ---------- */
@@ -260,14 +264,6 @@ const IconZoomOut = () => (
   </IconSvg>
 );
 
-const IconIf = () => (
-  <span style={{ fontSize: '11px', fontWeight: 800, fontFamily: 'monospace', lineHeight: 1 }}>{'{if}'}</span>
-);
-
-const IconEach = () => (
-  <span style={{ fontSize: '10px', fontWeight: 800, fontFamily: 'monospace', lineHeight: 1 }}>{'{loop}'}</span>
-);
-
 const IconTable = () => (
   <IconSvg strokeWidth="2">
     <rect x="3" y="3" width="18" height="18" rx="2" />
@@ -330,11 +326,28 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
   };
   const maxContentWidthPx = Math.max(200, orientationSpec.pageWidthPx - pageSpec.pagePaddingPx * 2);
   const editorRef = useRef(null);
+  const viewportRef = useRef(null);
+  const stageRef = useRef(null);
   const fileInputRef = useRef(null);
   const tableMenuRef = useRef(null);
+  const colorMenuRef = useRef(null);
   const savedRangeRef = useRef(null);
+  const selectedImageRef = useRef(null);
+  const historyRef = useRef({ stack: [value || ''], index: 0 });
+  const lastEmittedRef = useRef(null);
+  const typingTimerRef = useRef(null);
 
+  const [historyFlags, setHistoryFlags] = useState({ canUndo: false, canRedo: false });
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const fitScale = viewportWidth > 0
+    ? Math.min(1, Math.max(0.35, (viewportWidth - 24) / orientationSpec.pageWidthPx))
+    : 1;
+  const [imageBox, setImageBox] = useState(null);
   const [showTableMenu, setShowTableMenu] = useState(false);
+  const [showColorMenu, setShowColorMenu] = useState(false);
+  const [activeTextColor, setActiveTextColor] = useState('#1a1a2e');
+  const [customColorHex, setCustomColorHex] = useState('#1a1a2e');
+  const [activeFontSize, setActiveFontSize] = useState('14px');
   const [tableRows, setTableRows] = useState(3);
   const [tableCols, setTableCols] = useState(3);
   const [tableHeader, setTableHeader] = useState(true);
@@ -354,27 +367,91 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
     insertOrderedList: false,
   });
 
+  const rgbToHex = (rgb) => {
+    if (!rgb || typeof rgb !== 'string') return '#1a1a2e';
+    if (rgb.startsWith('#')) return rgb;
+    const match = rgb.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+    if (!match) return '#1a1a2e';
+    const toHex = (n) => Math.max(0, Math.min(255, parseInt(n, 10))).toString(16).padStart(2, '0');
+    return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`;
+  };
+
+  const getSelectedPlaceholderTokens = useCallback(() => {
+    if (!editorRef.current) return [];
+    const sel = window.getSelection();
+    const range = sel && sel.rangeCount > 0 && editorRef.current.contains(sel.getRangeAt(0).commonAncestorContainer)
+      ? sel.getRangeAt(0)
+      : savedRangeRef.current;
+    if (!range || range.collapsed) return [];
+
+    const tokens = [];
+    editorRef.current.querySelectorAll('.placeholder-token').forEach((token) => {
+      try {
+        if (range.intersectsNode(token)) {
+          tokens.push(token);
+        }
+      } catch {
+        // ignore detached nodes
+      }
+    });
+    return tokens;
+  }, []);
+
   const updateActiveFormats = useCallback(() => {
     if (!editorRef.current) return;
     try {
+      const tokens = getSelectedPlaceholderTokens();
+      let boldState = document.queryCommandState('bold');
+      if (tokens.length > 0) {
+        boldState = tokens.every((t) => {
+          const fw = window.getComputedStyle(t).fontWeight;
+          return fw === 'bold' || parseInt(fw, 10) >= 600 || Boolean(t.closest('b, strong'));
+        });
+      }
+
+      const sel = window.getSelection();
+      let anchorEl = sel && sel.rangeCount > 0 ? sel.anchorNode : null;
+      if (anchorEl && anchorEl.nodeType === 3) anchorEl = anchorEl.parentNode;
+      if (tokens.length > 0) anchorEl = tokens[0];
+
+      let blockAlign = '';
+      if (anchorEl && editorRef.current.contains(anchorEl)) {
+        const computed = window.getComputedStyle(anchorEl);
+        const px = Math.round(parseFloat(computed.fontSize) || 14);
+        const matchedOpt = FONT_SIZE_OPTIONS.find((o) => parseInt(o.label, 10) === px);
+        setActiveFontSize(matchedOpt ? matchedOpt.label : `${px}px`);
+        setActiveTextColor(rgbToHex(computed.color));
+
+        const block = anchorEl === editorRef.current
+          ? null
+          : anchorEl.closest('p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, div');
+        if (block && block !== editorRef.current && editorRef.current.contains(block)) {
+          const rawAlign = (block.style.textAlign || block.getAttribute('align') || window.getComputedStyle(block).textAlign || '').toLowerCase();
+          const isRtl = window.getComputedStyle(block).direction === 'rtl';
+          if (rawAlign === 'start') blockAlign = isRtl ? 'right' : 'left';
+          else if (rawAlign === 'end') blockAlign = isRtl ? 'left' : 'right';
+          else if (['left', 'center', 'right', 'justify'].includes(rawAlign)) blockAlign = rawAlign;
+        }
+      }
+
       setActiveFormats({
-        bold: document.queryCommandState('bold'),
+        bold: boldState,
         italic: document.queryCommandState('italic'),
         underline: document.queryCommandState('underline'),
         strikeThrough: document.queryCommandState('strikeThrough'),
         subscript: document.queryCommandState('subscript'),
         superscript: document.queryCommandState('superscript'),
-        justifyLeft: document.queryCommandState('justifyLeft'),
-        justifyCenter: document.queryCommandState('justifyCenter'),
-        justifyRight: document.queryCommandState('justifyRight'),
-        justifyFull: document.queryCommandState('justifyFull'),
+        justifyLeft: blockAlign ? blockAlign === 'left' : document.queryCommandState('justifyLeft'),
+        justifyCenter: blockAlign ? blockAlign === 'center' : document.queryCommandState('justifyCenter'),
+        justifyRight: blockAlign ? blockAlign === 'right' : document.queryCommandState('justifyRight'),
+        justifyFull: blockAlign ? blockAlign === 'justify' : document.queryCommandState('justifyFull'),
         insertUnorderedList: document.queryCommandState('insertUnorderedList'),
         insertOrderedList: document.queryCommandState('insertOrderedList'),
       });
     } catch {
       // ignore
     }
-  }, []);
+  }, [getSelectedPlaceholderTokens]);
 
   useEffect(() => {
     try {
@@ -384,31 +461,135 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
     }
   }, []);
 
-  // Close table popover when clicking outside
+  // Close table/color popovers when clicking outside
   useEffect(() => {
-    if (!showTableMenu) return;
+    if (!showTableMenu && !showColorMenu) return;
     const handleClickOutside = (e) => {
-      if (tableMenuRef.current && !tableMenuRef.current.contains(e.target)) {
+      if (showTableMenu && tableMenuRef.current && !tableMenuRef.current.contains(e.target)) {
         setShowTableMenu(false);
+      }
+      if (showColorMenu && colorMenuRef.current && !colorMenuRef.current.contains(e.target)) {
+        setShowColorMenu(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [showTableMenu]);
+  }, [showTableMenu, showColorMenu]);
+
+  const syncHistoryFlags = useCallback(() => {
+    const { stack, index } = historyRef.current;
+    setHistoryFlags({
+      canUndo: index > 0,
+      canRedo: index < stack.length - 1,
+    });
+  }, []);
+
+  const pushHistory = useCallback((html) => {
+    const clean = html || '';
+    const { stack, index } = historyRef.current;
+    if (stack[index] === clean) return;
+    const nextStack = stack.slice(0, index + 1);
+    nextStack.push(clean);
+    if (nextStack.length > 120) {
+      nextStack.shift();
+    }
+    historyRef.current = { stack: nextStack, index: nextStack.length - 1 };
+    syncHistoryFlags();
+  }, [syncHistoryFlags]);
 
   // Keep the DOM in sync when `value` changes externally (e.g. prefill on edit mode)
   useEffect(() => {
-    if (editorRef.current && editorRef.current.innerHTML !== value) {
-      editorRef.current.innerHTML = value || '';
+    const incoming = value || '';
+    if (editorRef.current && incoming !== lastEmittedRef.current && editorRef.current.innerHTML !== incoming) {
+      editorRef.current.innerHTML = incoming;
+      lastEmittedRef.current = incoming;
+      historyRef.current = { stack: [incoming], index: 0 };
+      syncHistoryFlags();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
+  }, [value, syncHistoryFlags]);
 
-  const emitChange = useCallback(() => {
-    if (editorRef.current) {
-      onChange(editorRef.current.innerHTML);
+  useEffect(() => () => {
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+  }, []);
+
+  const emitChange = useCallback((mode = 'immediate') => {
+    if (!editorRef.current) return;
+    const html = editorRef.current.innerHTML;
+    lastEmittedRef.current = html;
+
+    if (mode === 'debounced') {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = setTimeout(() => {
+        pushHistory(editorRef.current ? editorRef.current.innerHTML : html);
+        typingTimerRef.current = null;
+      }, 280);
+    } else {
+      if (typingTimerRef.current) {
+        clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+      pushHistory(html);
     }
-  }, [onChange]);
+
+    onChange(html);
+  }, [onChange, pushHistory]);
+
+  const handleUndo = useCallback(() => {
+    if (!editorRef.current) return;
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+      pushHistory(editorRef.current.innerHTML);
+    }
+    const { stack, index } = historyRef.current;
+    if (index <= 0) return;
+    const nextIdx = index - 1;
+    const targetHtml = stack[nextIdx];
+    historyRef.current.index = nextIdx;
+    selectedImageRef.current = null;
+    setImageBox(null);
+    editorRef.current.innerHTML = targetHtml;
+    lastEmittedRef.current = targetHtml;
+    onChange(targetHtml);
+    editorRef.current.focus();
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(editorRef.current);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedRangeRef.current = range.cloneRange();
+    }
+    syncHistoryFlags();
+    updateActiveFormats();
+  }, [onChange, pushHistory, syncHistoryFlags, updateActiveFormats]);
+
+  const handleRedo = useCallback(() => {
+    if (!editorRef.current) return;
+    const { stack, index } = historyRef.current;
+    if (index >= stack.length - 1) return;
+    const nextIdx = index + 1;
+    const targetHtml = stack[nextIdx];
+    historyRef.current.index = nextIdx;
+    selectedImageRef.current = null;
+    setImageBox(null);
+    editorRef.current.innerHTML = targetHtml;
+    lastEmittedRef.current = targetHtml;
+    onChange(targetHtml);
+    editorRef.current.focus();
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(editorRef.current);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedRangeRef.current = range.cloneRange();
+    }
+    syncHistoryFlags();
+    updateActiveFormats();
+  }, [onChange, syncHistoryFlags, updateActiveFormats]);
 
   // Expose an imperative "insert HTML block" function to the parent (TemplateForm
   // uses this to inject the locked signature placeholder into the footer editor
@@ -433,14 +614,81 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
   }, [insertBlockRef]);
 
   const exec = (command, arg = null) => {
-    editorRef.current?.focus();
+    if (!editorRef.current) return;
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+      pushHistory(editorRef.current.innerHTML);
+    }
+    editorRef.current.focus();
+    restoreSelection();
     document.execCommand(command, false, arg);
+    if (command === 'removeFormat') {
+      getSelectedPlaceholderTokens().forEach((token) => {
+        token.style.fontWeight = '';
+        token.style.fontSize = '';
+        token.style.color = '';
+        token.style.fontFamily = '';
+      });
+    }
+    saveSelection();
     emitChange();
     updateActiveFormats();
   };
 
+  const getLeafBlocksInSelection = () => {
+    if (!editorRef.current) return [];
+    const sel = window.getSelection();
+    const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : savedRangeRef.current;
+    if (!range) return [];
+
+    const BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, div';
+    const blocks = [];
+    const candidates = editorRef.current.querySelectorAll(BLOCK_SELECTOR);
+    candidates.forEach((el) => {
+      if (el === editorRef.current) return;
+      if (el.tagName === 'DIV' && el.querySelector('p, h1, h2, h3, h4, h5, h6, li, blockquote, table, div')) {
+        return;
+      }
+      try {
+        if (range.intersectsNode(el)) {
+          blocks.push(el);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    if (blocks.length === 0) {
+      let node = range.commonAncestorContainer;
+      if (node && node.nodeType === 3) node = node.parentNode;
+      const closest = node?.closest?.(BLOCK_SELECTOR);
+      if (closest && closest !== editorRef.current && editorRef.current.contains(closest)) {
+        blocks.push(closest);
+      }
+    }
+    return blocks;
+  };
+
   const handleAlign = (alignment) => {
-    editorRef.current?.focus();
+    if (!editorRef.current) return;
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+      pushHistory(editorRef.current.innerHTML);
+    }
+    editorRef.current.focus();
+    restoreSelection();
+
+    const selectedImgWrap = selectedImageRef.current && editorRef.current.contains(selectedImageRef.current)
+      ? selectedImageRef.current
+      : null;
+    if (selectedImgWrap && alignment !== 'justify') {
+      setImageAlignment(alignment);
+      updateActiveFormats();
+      return;
+    }
+
     const cmdMap = {
       left: 'justifyLeft',
       center: 'justifyCenter',
@@ -450,20 +698,27 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
 
     const sel = window.getSelection();
     if (sel && sel.rangeCount > 0) {
-      let node = sel.anchorNode;
-      if (node && node.nodeType === 3) node = node.parentNode;
-      const block = node?.closest('p, h1, h2, h3, h4, h5, h6, li, blockquote, div, td, th');
-      if (block && editorRef.current?.contains(block)) {
-        block.style.textAlign = alignment;
-        block.setAttribute('align', alignment);
+      let anchor = sel.anchorNode;
+      if (anchor && anchor.nodeType === 3) anchor = anchor.parentNode;
+      if (anchor === editorRef.current) {
+        document.execCommand('formatBlock', false, 'p');
       }
     }
 
     if (cmdMap[alignment]) {
       document.execCommand(cmdMap[alignment], false, null);
     }
+
+    const blocks = getLeafBlocksInSelection();
+    blocks.forEach((block) => {
+      block.style.textAlign = alignment;
+      block.setAttribute('align', alignment);
+    });
+
+    saveSelection();
     emitChange();
     updateActiveFormats();
+    requestAnimationFrame(syncImageBox);
   };
 
   const handleHeadingChange = (e) => {
@@ -473,64 +728,174 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
 
   const handleFontFamilyChange = (e) => {
     const fontVal = e.target.value;
-    if (!fontVal) return;
-    editorRef.current?.focus();
+    if (!fontVal || !editorRef.current) return;
+    editorRef.current.focus();
+    restoreSelection();
+    const tokens = getSelectedPlaceholderTokens();
     const primaryName = fontVal.split(',')[0].replace(/['"]/g, '').trim();
     document.execCommand('fontName', false, primaryName);
-    editorRef.current?.querySelectorAll(`font[face="${primaryName}"]`).forEach((el) => {
+    editorRef.current.querySelectorAll(`font[face="${primaryName}"]`).forEach((el) => {
       el.style.fontFamily = fontVal;
     });
+    tokens.forEach((token) => {
+      token.style.fontFamily = fontVal;
+    });
+    saveSelection();
     emitChange();
+    updateActiveFormats();
   };
 
   const handleSetDirection = (dir) => {
-    editorRef.current?.focus();
-    const sel = window.getSelection();
-    if (!sel || !sel.rangeCount) return;
-    let node = sel.anchorNode;
-    if (node && node.nodeType === 3) node = node.parentNode;
-    const block = node?.closest('p, h1, h2, h3, h4, h5, h6, li, blockquote, div, td, th');
-    if (block && editorRef.current.contains(block)) {
+    if (!editorRef.current) return;
+    editorRef.current.focus();
+    restoreSelection();
+    let blocks = getLeafBlocksInSelection();
+    if (blocks.length === 0) {
+      document.execCommand('formatBlock', false, 'p');
+      blocks = getLeafBlocksInSelection();
+    }
+    blocks.forEach((block) => {
       block.setAttribute('dir', dir);
       block.style.direction = dir;
       block.style.textAlign = dir === 'rtl' ? 'right' : 'left';
-    } else {
-      exec('formatBlock', 'p');
-      const updatedSel = window.getSelection();
-      let updatedNode = updatedSel?.anchorNode;
-      if (updatedNode?.nodeType === 3) updatedNode = updatedNode.parentNode;
-      const updatedBlock = updatedNode?.closest('p, div');
-      if (updatedBlock && editorRef.current.contains(updatedBlock)) {
-        updatedBlock.setAttribute('dir', dir);
-        updatedBlock.style.direction = dir;
-        updatedBlock.style.textAlign = dir === 'rtl' ? 'right' : 'left';
-      }
-    }
+      block.setAttribute('align', dir === 'rtl' ? 'right' : 'left');
+    });
+    saveSelection();
     emitChange();
+    updateActiveFormats();
+  };
+
+  const handleBold = () => {
+    editorRef.current?.focus();
+    restoreSelection();
+    const tokens = getSelectedPlaceholderTokens();
+    const sel = window.getSelection();
+    const selectedText = sel ? sel.toString() : '';
+
+    if (tokens.length > 0) {
+      const targetBold = !tokens.every((t) => {
+        const fw = window.getComputedStyle(t).fontWeight;
+        return fw === 'bold' || parseInt(fw, 10) >= 600 || Boolean(t.closest('b, strong'));
+      });
+      const tokenTextSum = tokens.map((t) => t.textContent).join('').replace(/\s+/g, '');
+      const selTextNorm = selectedText.replace(/\s+/g, '');
+      const isOnlyPlaceholderSelection = !selTextNorm || selTextNorm === tokenTextSum;
+
+      if (!isOnlyPlaceholderSelection) {
+        document.execCommand('bold', false, null);
+      }
+      tokens.forEach((t) => {
+        t.style.fontWeight = targetBold ? '700' : '400';
+      });
+      saveSelection();
+      emitChange();
+      updateActiveFormats();
+      return;
+    }
+
+    document.execCommand('bold', false, null);
+    saveSelection();
+    emitChange();
+    updateActiveFormats();
   };
 
   const handleFontSizeChange = (e) => {
-    const opt = FONT_SIZE_OPTIONS.find((o) => o.label === e.target.value);
-    if (!opt) return;
-    editorRef.current?.focus();
-    document.execCommand('fontSize', false, opt.value); // inserts legacy <font size="N">…
-    // …then correct every legacy <font> in the editor to the exact px the person picked
-    // (several labels share one legacy bucket 1-7, e.g. "10px" and "8px" both use size=1).
-    editorRef.current?.querySelectorAll(`font[size="${opt.value}"]`).forEach((el) => {
-      if (!el.style.fontSize) el.style.fontSize = FONT_SIZE_PX_BY_LABEL[e.target.value];
+    const pxSize = e.target.value;
+    const opt = FONT_SIZE_OPTIONS.find((o) => o.label === pxSize);
+    if (!opt || !editorRef.current) return;
+
+    editorRef.current.focus();
+    restoreSelection();
+
+    const tokens = getSelectedPlaceholderTokens();
+
+    // Mark existing font[size="7"] so we only rewrite nodes created by this execCommand call
+    const existingSentinelFonts = new Set();
+    editorRef.current.querySelectorAll('font[size="7"]').forEach((el) => {
+      existingSentinelFonts.add(el);
     });
+
+    document.execCommand('fontSize', false, '7');
+
+    editorRef.current.querySelectorAll('font[size="7"]').forEach((el) => {
+      if (existingSentinelFonts.has(el)) return;
+      el.removeAttribute('size');
+      el.style.fontSize = pxSize;
+      // Clear nested conflicting font-size rules inside the newly sized range
+      el.querySelectorAll('[style*="font-size"]').forEach((child) => {
+        if (!child.classList.contains('placeholder-token')) {
+          child.style.fontSize = '';
+        }
+      });
+    });
+
+    // Directly apply size onto any selected placeholder tokens so formatted placeholders persist 1:1 into PDFs
+    tokens.forEach((token) => {
+      token.style.fontSize = pxSize;
+    });
+
+    setActiveFontSize(pxSize);
+    saveSelection();
     emitChange();
+    updateActiveFormats();
   };
 
-  const handleTextColor = (color) => exec('foreColor', color);
+  const normalizeHexColor = (val) => {
+    if (!val || typeof val !== 'string') return null;
+    const trimmed = val.trim();
+    if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
+    if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
+      const r = trimmed[1];
+      const g = trimmed[2];
+      const b = trimmed[3];
+      return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+    }
+    return null;
+  };
+
+  const handleTextColor = (color, closeMenu = true) => {
+    const validColor = normalizeHexColor(color) || color;
+    if (!validColor || !editorRef.current) return;
+
+    editorRef.current.focus();
+    restoreSelection();
+
+    const tokens = getSelectedPlaceholderTokens();
+    try {
+      document.execCommand('styleWithCSS', false, true);
+    } catch {
+      // ignore if unsupported
+    }
+    document.execCommand('foreColor', false, validColor);
+    try {
+      document.execCommand('styleWithCSS', false, false);
+    } catch {
+      // ignore
+    }
+
+    // Apply explicit inline color to selected placeholder tokens as well
+    tokens.forEach((token) => {
+      token.style.color = validColor;
+    });
+
+    setActiveTextColor(validColor);
+    setCustomColorHex(validColor);
+    if (closeMenu) setShowColorMenu(false);
+    saveSelection();
+    emitChange();
+    updateActiveFormats();
+  };
+
   const handleHighlight = (color) => {
     editorRef.current?.focus();
+    restoreSelection();
     // hiliteColor isn't supported in every engine; backColor is the older fallback.
     if (document.queryCommandSupported && document.queryCommandSupported('hiliteColor')) {
       document.execCommand('hiliteColor', false, color);
     } else {
       document.execCommand('backColor', false, color);
     }
+    saveSelection();
     emitChange();
   };
 
@@ -556,20 +921,9 @@ export default function RichTextEditor({ value, onChange, availableFields = [], 
       const html = `<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${label}</a>&nbsp;`;
       document.execCommand('insertHTML', false, html);
     }
+    saveSelection();
     emitChange();
     updateActiveFormats();
-  };
-
-  const insertConditionalBlock = () => {
-    const condition = window.prompt('Condition (e.g. "employee.salary > 5000"):', 'employee.salary > 5000');
-    if (!condition) return;
-    exec('insertHTML', `<div class="rte-block-marker">{{#if ${condition}}}</div><p>Content shown only when true…</p><div class="rte-block-marker">{{/if}}</div>`);
-  };
-
-  const insertLoopBlock = () => {
-    const listPath = window.prompt('List field to loop over (e.g. "employee.leave_history"):', 'employee.leave_history');
-    if (!listPath) return;
-    exec('insertHTML', `<div class="rte-block-marker">{{#each ${listPath}}}</div><p>{{this.note}}</p><div class="rte-block-marker">{{/each}}</div>`);
   };
 
   const saveSelection = () => {
@@ -811,7 +1165,81 @@ const handleImageFileSelected = (e) => {
   e.target.value = '';
 };
 
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => setViewportWidth(el.clientWidth || el.offsetWidth || 0);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const syncImageBox = useCallback(() => {
+    const wrap = selectedImageRef.current;
+    const stage = stageRef.current;
+    if (!wrap || !stage || !editorRef.current || !editorRef.current.contains(wrap)) {
+      selectedImageRef.current = null;
+      setImageBox(null);
+      return;
+    }
+    const stageRect = stage.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    const scale = fitScale > 0 ? fitScale : 1;
+    setImageBox({
+      left: Math.round((wrapRect.left - stageRect.left) / scale),
+      top: Math.round((wrapRect.top - stageRect.top) / scale),
+      width: Math.max(1, Math.round(wrapRect.width / scale)),
+      height: Math.max(1, Math.round(wrapRect.height / scale)),
+    });
+  }, [fitScale]);
+
+  const selectImageWrap = useCallback((wrap) => {
+    if (!wrap || !editorRef.current?.contains(wrap)) {
+      selectedImageRef.current = null;
+      setImageBox(null);
+      return;
+    }
+    selectedImageRef.current = wrap;
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNode(wrap);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedRangeRef.current = range.cloneRange();
+    }
+    requestAnimationFrame(syncImageBox);
+  }, [syncImageBox]);
+
+  useEffect(() => {
+    const rafId = requestAnimationFrame(syncImageBox);
+    return () => cancelAnimationFrame(rafId);
+  }, [value, normalizedOrientation, syncImageBox]);
+
+  useEffect(() => {
+    window.addEventListener('resize', syncImageBox);
+    const handleDocMouseDown = (e) => {
+      if (!selectedImageRef.current) return;
+      if (e.target?.closest?.('.rte-resize-overlay')) return;
+      if (e.target?.closest?.('.rte-toolbar')) return;
+      const clickedWrap = e.target?.closest?.('.rte-image-wrap');
+      if (!clickedWrap || !editorRef.current?.contains(clickedWrap)) {
+        selectedImageRef.current = null;
+        setImageBox(null);
+      }
+    };
+    document.addEventListener('mousedown', handleDocMouseDown);
+    return () => {
+      window.removeEventListener('resize', syncImageBox);
+      document.removeEventListener('mousedown', handleDocMouseDown);
+    };
+  }, [syncImageBox]);
+
   const getSelectedImageWrap = () => {
+    if (selectedImageRef.current && editorRef.current?.contains(selectedImageRef.current)) {
+      return selectedImageRef.current;
+    }
     const selection = window.getSelection();
     let node = selection?.anchorNode;
     while (node && node.nodeType !== 1) node = node.parentNode;
@@ -843,16 +1271,119 @@ const handleImageFileSelected = (e) => {
       wrap.style.margin = '8px auto';
     }
     emitChange();
+    requestAnimationFrame(syncImageBox);
   };
 
   const resizeSelectedImage = (factor) => {
     const wrap = getSelectedImageWrap();
     if (!wrap) return;
     const currentWidth = wrap.offsetWidth || 220;
-    const newWidth = Math.max(30, Math.min(maxContentWidthPx, Math.round(currentWidth * factor)));
+    const currentHeight = wrap.offsetHeight || 120;
+    const newWidth = Math.max(24, Math.min(maxContentWidthPx, Math.round(currentWidth * factor)));
+    const scale = newWidth / Math.max(1, currentWidth);
     wrap.style.width = `${newWidth}px`;
-    wrap.style.height = 'auto';
+    wrap.style.maxHeight = '';
+    if (wrap.style.height && wrap.style.height !== 'auto') {
+      wrap.style.height = `${Math.max(20, Math.round(currentHeight * scale))}px`;
+    } else {
+      wrap.style.height = 'auto';
+    }
+    const img = wrap.querySelector('img');
+    if (img) {
+      img.style.width = '100%';
+      img.style.height = wrap.style.height === 'auto' ? 'auto' : '100%';
+    }
     emitChange();
+    requestAnimationFrame(syncImageBox);
+  };
+
+  const resetSelectedImageRatio = () => {
+    const wrap = getSelectedImageWrap();
+    if (!wrap) return;
+    const img = wrap.querySelector('img');
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      const w = wrap.offsetWidth || 180;
+      const naturalH = Math.max(20, Math.round(w * (img.naturalHeight / img.naturalWidth)));
+      wrap.style.height = `${naturalH}px`;
+      img.style.width = '100%';
+      img.style.height = '100%';
+    } else {
+      wrap.style.height = 'auto';
+      if (img) img.style.height = 'auto';
+    }
+    emitChange();
+    requestAnimationFrame(syncImageBox);
+  };
+
+  const startImageResize = (direction, e) => {
+    const wrap = getSelectedImageWrap();
+    if (!wrap) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const scale = fitScale > 0 ? fitScale : 1;
+    const rect = wrap.getBoundingClientRect();
+    const startW = Math.max(24, rect.width / scale);
+    const startH = Math.max(20, rect.height / scale);
+    const aspectRatio = startW / Math.max(1, startH);
+    const img = wrap.querySelector('img');
+
+    const hasHoriz = direction.includes('e') || direction.includes('w');
+    const hasVert = direction.includes('n') || direction.includes('s');
+    const isCorner = hasHoriz && hasVert;
+
+    const handleMove = (moveEvt) => {
+      const dx = (moveEvt.clientX - startX) / scale;
+      const dy = (moveEvt.clientY - startY) / scale;
+
+      let nextW = startW;
+      let nextH = startH;
+
+      if (direction.includes('e')) nextW = startW + dx;
+      else if (direction.includes('w')) nextW = startW - dx;
+
+      if (direction.includes('s')) nextH = startH + dy;
+      else if (direction.includes('n')) nextH = startH - dy;
+
+      if (isCorner && moveEvt.shiftKey) {
+        // Hold Shift while dragging any corner to preserve exact aspect ratio
+        nextH = nextW / aspectRatio;
+      }
+
+      const clampedW = Math.max(24, Math.min(maxContentWidthPx, Math.round(nextW)));
+      const clampedH = Math.max(20, Math.min(900, Math.round(nextH)));
+
+      if (hasHoriz) {
+        wrap.style.width = `${clampedW}px`;
+      }
+      if (hasVert) {
+        wrap.style.maxHeight = '';
+        wrap.style.height = `${clampedH}px`;
+      } else if (!wrap.style.height || wrap.style.height === 'auto') {
+        wrap.style.height = `${startH}px`;
+      }
+
+      if (img) {
+        img.style.width = '100%';
+        img.style.height = '100%';
+        img.style.display = 'block';
+      }
+      syncImageBox();
+    };
+
+    const handleUp = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      syncImageBox();
+      emitChange();
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
   };
 
   const handleDrop = (e) => {
@@ -880,24 +1411,33 @@ const handleImageFileSelected = (e) => {
     <div className="rich-text-editor">
       <div className="rte-toolbar">
         <div className="rte-group">
-          <ToolBtn onClick={() => exec('undo')} title="Undo"><IconUndo /></ToolBtn>
-          <ToolBtn onClick={() => exec('redo')} title="Redo"><IconRedo /></ToolBtn>
+          <ToolBtn onClick={handleUndo} title="Undo (Ctrl+Z)" disabled={!historyFlags.canUndo}><IconUndo /></ToolBtn>
+          <ToolBtn onClick={handleRedo} title="Redo (Ctrl+Y)" disabled={!historyFlags.canRedo}><IconRedo /></ToolBtn>
         </div>
 
         <span className="rte-divider" />
 
         <div className="rte-group">
-          <select onChange={handleHeadingChange} defaultValue="P" className="rte-select rte-select-heading" title="Heading style">
+          <select onMouseDown={saveSelection} onChange={handleHeadingChange} defaultValue="P" className="rte-select rte-select-heading" title="Heading style">
             {HEADING_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>{opt.label}</option>
             ))}
           </select>
-          <select onChange={handleFontFamilyChange} defaultValue="" className="rte-select rte-select-font" title="Font family">
+          <select onMouseDown={saveSelection} onChange={handleFontFamilyChange} defaultValue="" className="rte-select rte-select-font" title="Font family">
             {FONT_FAMILY_OPTIONS.map((opt) => (
               <option key={opt.label} value={opt.value}>{opt.label}</option>
             ))}
           </select>
-          <select onChange={handleFontSizeChange} defaultValue="14px" className="rte-select rte-select-size" title="Font size">
+          <select
+            value={FONT_SIZE_OPTIONS.some((o) => o.label === activeFontSize) ? activeFontSize : ''}
+            onMouseDown={saveSelection}
+            onChange={handleFontSizeChange}
+            className="rte-select rte-select-size"
+            title="Font size"
+          >
+            {!FONT_SIZE_OPTIONS.some((o) => o.label === activeFontSize) && (
+              <option value="" disabled>{activeFontSize || 'Size'}</option>
+            )}
             {FONT_SIZE_OPTIONS.map((opt) => (
               <option key={opt.label} value={opt.label}>{opt.label}</option>
             ))}
@@ -907,7 +1447,7 @@ const handleImageFileSelected = (e) => {
         <span className="rte-divider" />
 
         <div className="rte-group">
-          <ToolBtn onClick={() => exec('bold')} title="Bold (Ctrl+B)" active={activeFormats.bold}><IconBold /></ToolBtn>
+          <ToolBtn onClick={handleBold} title="Bold (Ctrl+B)" active={activeFormats.bold}><IconBold /></ToolBtn>
           <ToolBtn onClick={() => exec('italic')} title="Italic (Ctrl+I)" active={activeFormats.italic}><IconItalic /></ToolBtn>
           <ToolBtn onClick={() => exec('underline')} title="Underline (Ctrl+U)" active={activeFormats.underline}><IconUnderline /></ToolBtn>
           <ToolBtn onClick={() => exec('strikeThrough')} title="Strikethrough" active={activeFormats.strikeThrough}><IconStrike /></ToolBtn>
@@ -917,15 +1457,112 @@ const handleImageFileSelected = (e) => {
 
         <span className="rte-divider" />
 
-        <div className="rte-group">
-          <label className="rte-color-swatch" title="Text color">
-            <span className="rte-color-swatch-icon">A</span>
-            <input type="color" list="rte-text-colors" onChange={(e) => handleTextColor(e.target.value)} onMouseDown={(e) => e.stopPropagation()} defaultValue="#1a1a2e" />
-            <datalist id="rte-text-colors">{TEXT_COLOR_SWATCHES.map((c) => <option key={c} value={c} />)}</datalist>
-          </label>
-          <label className="rte-color-swatch rte-color-swatch-highlight" title="Highlight / background color">
+        <div className="rte-group" style={{ position: 'relative' }} ref={colorMenuRef}>
+          <div className="rte-color-split" title="Text color">
+            <button
+              type="button"
+              className="rte-btn rte-color-apply-btn"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveSelection();
+              }}
+              onClick={() => handleTextColor(activeTextColor, false)}
+              title={`Apply text color (${activeTextColor})`}
+              aria-label="Apply text color"
+            >
+              <span className="rte-color-swatch-icon" style={{ borderBottom: `3px solid ${activeTextColor}` }}>A</span>
+            </button>
+            <button
+              type="button"
+              className={`rte-btn rte-color-caret-btn${showColorMenu ? ' rte-btn-active' : ''}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                saveSelection();
+              }}
+              onClick={() => setShowColorMenu((prev) => !prev)}
+              title="Choose text color"
+              aria-label="Open text color picker"
+            >
+              ▾
+            </button>
+          </div>
+
+          {showColorMenu && (
+            <div
+              className="rte-color-popover"
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <div className="rte-color-popover-title">Text Color</div>
+              <div className="rte-color-grid">
+                {TEXT_COLOR_SWATCHES.map((swatch) => (
+                  <button
+                    key={swatch}
+                    type="button"
+                    className={`rte-color-chip${activeTextColor.toLowerCase() === swatch.toLowerCase() ? ' is-selected' : ''}`}
+                    style={{ backgroundColor: swatch }}
+                    title={swatch}
+                    aria-label={`Color ${swatch}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleTextColor(swatch, true)}
+                  />
+                ))}
+              </div>
+              <div className="rte-color-custom-row">
+                <input
+                  type="color"
+                  className="rte-color-native-input"
+                  value={normalizeHexColor(customColorHex) || '#1a1a2e'}
+                  onChange={(e) => {
+                    setCustomColorHex(e.target.value);
+                    handleTextColor(e.target.value, false);
+                  }}
+                  title="Pick any custom font color"
+                  aria-label="Custom color picker"
+                />
+                <input
+                  type="text"
+                  className="rte-color-hex-input"
+                  value={customColorHex}
+                  onChange={(e) => setCustomColorHex(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const hex = normalizeHexColor(customColorHex);
+                      if (hex) handleTextColor(hex, true);
+                    }
+                  }}
+                  placeholder="#1a1a2e"
+                  aria-label="Hex color code"
+                />
+                <button
+                  type="button"
+                  className="rte-table-action-btn"
+                  onClick={() => {
+                    const hex = normalizeHexColor(customColorHex);
+                    if (hex) handleTextColor(hex, true);
+                  }}
+                >
+                  Apply
+                </button>
+              </div>
+              <button
+                type="button"
+                className="rte-color-reset-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleTextColor('#1a1a2e', true)}
+              >
+                Reset to default (#1a1a2e)
+              </button>
+            </div>
+          )}
+
+          <label
+            className="rte-color-swatch rte-color-swatch-highlight"
+            title="Highlight / background color"
+            onMouseDown={saveSelection}
+          >
             <span className="rte-color-swatch-icon">▧</span>
-            <input type="color" list="rte-highlight-colors" onChange={(e) => handleHighlight(e.target.value)} onMouseDown={(e) => e.stopPropagation()} defaultValue="#fef08a" />
+            <input type="color" list="rte-highlight-colors" onChange={(e) => handleHighlight(e.target.value)} defaultValue="#fef08a" />
             <datalist id="rte-highlight-colors">{HIGHLIGHT_SWATCHES.map((c) => <option key={c} value={c} />)}</datalist>
           </label>
         </div>
@@ -1125,17 +1762,6 @@ const handleImageFileSelected = (e) => {
         <span className="rte-divider" />
 
         <div className="rte-group">
-          <ToolBtn onClick={insertConditionalBlock} title="Insert conditional block — shows content only when a condition is true, e.g. {{#if employee.salary > 5000}}…{{/if}}">
-            <IconIf />
-          </ToolBtn>
-          <ToolBtn onClick={insertLoopBlock} title="Insert loop block for tabular data (e.g. salary breakdown, leave history rows) — {{#each list}}…{{/each}}">
-            <IconEach />
-          </ToolBtn>
-        </div>
-
-        <span className="rte-divider" />
-
-        <div className="rte-group">
           <ToolBtn onClick={handleImageButtonClick} title="Insert image (logo / signature)"><IconImage /></ToolBtn>
           <input
             ref={fileInputRef}
@@ -1198,42 +1824,143 @@ const handleImageFileSelected = (e) => {
           edited as three separate boxes, but end up flush against each other with no
           extra vertical gap on the real page — see documentAssembler.js.)
       */}
-      <div className="rte-page-viewport">
-        <div className="rte-page-canvas-badge">
-          <span>A4 {orientationSpec.label}</span>
-          <span>{orientationSpec.dimensionsLabel}</span>
+      <div className="rte-page-viewport" ref={viewportRef}>
+        <div>
+          <div className="rte-page-canvas-badge">
+            <span>A4 {orientationSpec.label}</span>
+            <span>{orientationSpec.dimensionsLabel}</span>
+          </div>
         </div>
         <div
-          ref={editorRef}
-          className={`rte-content rte-content-${region}`}
+          className="rte-page-stage"
+          ref={stageRef}
           style={{
             width: `${orientationSpec.pageWidthPx}px`,
-            minWidth: `${orientationSpec.pageWidthPx}px`,
-            minHeight: region === 'body' ? (normalizedOrientation === 'landscape' ? '200px' : '240px') : '90px',
-            margin: '0 auto',
-            paddingLeft: `${pageSpec.pagePaddingPx}px`,
-            paddingRight: `${pageSpec.pagePaddingPx}px`,
-            boxSizing: 'border-box',
-            fontFamily: "'Noto Sans', 'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans Ethiopic', 'Noto Sans Hebrew', 'Noto Sans Devanagari', 'Noto Sans SC', 'Noto Sans TC', 'Noto Sans JP', 'Noto Sans KR', Arial, sans-serif",
-            // Editor content is always on white — it simulates a real PDF page
-            // (white paper) so the author can judge colours and layout accurately.
-            color: '#1a1a2e',
-            unicodeBidi: 'plaintext',
-            background: '#ffffff',
+            zoom: `${Math.round(fitScale * 1000) / 10}%`,
           }}
-          contentEditable
-          suppressContentEditableWarning
-          onInput={() => {
-            emitChange();
-            updateActiveFormats();
-          }}
-          onBlur={emitChange}
-          onKeyUp={updateActiveFormats}
-          onMouseUp={updateActiveFormats}
-          onClick={updateActiveFormats}
-          onDrop={handleDrop}
-          onDragOver={handleDragOver}
-        />
+        >
+          <div
+            ref={editorRef}
+            className={`rte-content rte-content-${region}`}
+            style={{
+              width: `${orientationSpec.pageWidthPx}px`,
+              minWidth: `${orientationSpec.pageWidthPx}px`,
+              minHeight: region === 'body' ? (normalizedOrientation === 'landscape' ? '200px' : '240px') : '90px',
+              margin: '0 auto',
+              paddingLeft: `${pageSpec.pagePaddingPx}px`,
+              paddingRight: `${pageSpec.pagePaddingPx}px`,
+              boxSizing: 'border-box',
+              fontFamily: "'Noto Sans', 'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans Ethiopic', 'Noto Sans Hebrew', 'Noto Sans Devanagari', 'Noto Sans SC', 'Noto Sans TC', 'Noto Sans JP', 'Noto Sans KR', Arial, sans-serif",
+              // Editor content is always on white — it simulates a real PDF page
+              // (white paper) so the author can judge colours and layout accurately.
+              color: '#1a1a2e',
+              unicodeBidi: 'plaintext',
+              background: '#ffffff',
+            }}
+            contentEditable
+            suppressContentEditableWarning
+            onInput={() => {
+              saveSelection();
+              emitChange('debounced');
+              updateActiveFormats();
+              requestAnimationFrame(syncImageBox);
+            }}
+            onBlur={() => emitChange('immediate')}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && selectedImageRef.current) {
+                selectedImageRef.current = null;
+                setImageBox(null);
+              }
+              if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+                const k = e.key.toLowerCase();
+                if (k === 'z' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleUndo();
+                  return;
+                }
+                if (k === 'y' || (k === 'z' && e.shiftKey)) {
+                  e.preventDefault();
+                  handleRedo();
+                  return;
+                }
+                if (k === 'b' && getSelectedPlaceholderTokens().length > 0) {
+                  e.preventDefault();
+                  handleBold();
+                }
+              }
+            }}
+            onKeyUp={() => {
+              saveSelection();
+              updateActiveFormats();
+              requestAnimationFrame(syncImageBox);
+            }}
+            onMouseUp={() => {
+              saveSelection();
+              updateActiveFormats();
+            }}
+            onClick={(e) => {
+              const imgWrap = e.target?.closest?.('.rte-image-wrap');
+              if (imgWrap && editorRef.current?.contains(imgWrap)) {
+                selectImageWrap(imgWrap);
+                updateActiveFormats();
+                return;
+              }
+              selectedImageRef.current = null;
+              setImageBox(null);
+
+              const token = e.target?.closest?.('.placeholder-token');
+              if (token && editorRef.current?.contains(token)) {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNode(token);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                savedRangeRef.current = range.cloneRange();
+              } else {
+                saveSelection();
+              }
+              updateActiveFormats();
+            }}
+            onDrop={handleDrop}
+            onDragOver={handleDragOver}
+          />
+
+          {imageBox && (
+            <div
+              className="rte-resize-overlay"
+              style={{
+                left: `${imageBox.left}px`,
+                top: `${imageBox.top}px`,
+                width: `${imageBox.width}px`,
+                height: `${imageBox.height}px`,
+              }}
+              contentEditable={false}
+              aria-label="Resize selected logo or signature"
+            >
+              {['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((dir) => (
+                <button
+                  key={dir}
+                  type="button"
+                  className={`rte-resize-handle rte-resize-handle-${dir}`}
+                  onPointerDown={(e) => startImageResize(dir, e)}
+                  title="Drag to resize (hold Shift on corners to lock ratio)"
+                  aria-label={`Resize ${dir}`}
+                />
+              ))}
+              <div className="rte-resize-hud" onMouseDown={(e) => e.preventDefault()}>
+                <span>{imageBox.width} × {imageBox.height}px</span>
+                <button
+                  type="button"
+                  className="rte-resize-hud-btn"
+                  onClick={resetSelectedImageRatio}
+                  title="Restore natural aspect ratio"
+                >
+                  Fit Ratio
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
