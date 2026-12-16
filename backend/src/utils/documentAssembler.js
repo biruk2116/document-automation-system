@@ -240,6 +240,18 @@ function assembleDocumentHtml({
     direction: rtl;
     text-align: right;
   }
+  [align="left"], [style*="text-align: left"], [style*="text-align:left"] {
+    text-align: left !important;
+  }
+  [align="center"], [style*="text-align: center"], [style*="text-align:center"] {
+    text-align: center !important;
+  }
+  [align="right"], [style*="text-align: right"], [style*="text-align:right"] {
+    text-align: right !important;
+  }
+  [align="justify"], [style*="text-align: justify"], [style*="text-align:justify"] {
+    text-align: justify !important;
+  }
 
   /* Formal Word-style printable page container: fills printable area naturally without artificial clipping */
   .doc-container {
@@ -346,11 +358,22 @@ function assembleDocumentHtml({
     color: #0f172a;
   }
 
-  /* Images: Constrained to printable area */
+  /* Images & signatures: Constrained to printable area and kept whole across page breaks */
   img {
     max-width: 100%;
     height: auto;
-    page-break-inside: avoid;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+  .rte-image-wrap {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+  .rte-signature-wrap,
+  [data-signature-image="true"] {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    page-break-before: auto;
   }
 
   /* Page Break utilities */
@@ -446,11 +469,39 @@ function assembleDocumentHtml({
   font[size="6"] { font-size: 24pt; }
   font[size="7"] { font-size: 36pt; }
 
-  /* Signatures */
-  .signature-block, .signature-container, .visual-signature, [data-sig-field-id],
+  /* Signatures & Pagination Integrity:
+     - Never split a signature block or uploaded signature across pages.
+     - Keep signatures attached to their immediately preceding heading/line whenever space allows. */
+  .signature-block, .signature-container, .visual-signature, .rte-signature-wrap,
+  [data-sig-field-id], [data-signature-image="true"],
+  p:has(.rte-signature-wrap), p:has([data-signature-image="true"]),
   table.signature-table, table.signature-table tr, table.signature-table td {
     page-break-inside: avoid !important;
     break-inside: avoid !important;
+  }
+  .signature-keep-with-next,
+  p:has(+ .signature-block),
+  p:has(+ .signature-container),
+  p:has(+ [data-sig-field-id]),
+  p:has(+ .rte-signature-wrap),
+  p:has(> .rte-signature-wrap:only-child),
+  div:has(+ .signature-block),
+  div:has(+ .signature-container),
+  div:has(+ [data-sig-field-id]),
+  div:has(+ .rte-signature-wrap) {
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+  }
+  .doc-container:has(.doc-footer .signature-block, .doc-footer .rte-signature-wrap, .doc-footer [data-sig-field-id], .doc-footer [data-signature-image="true"]) .doc-body > *:last-child {
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+  }
+  .doc-footer:has(.signature-block, .rte-signature-wrap, [data-sig-field-id], [data-signature-image="true"]) {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+  .placeholder-token {
+    font-family: inherit;
   }
   .visual-signature {
     font-style: italic !important;
