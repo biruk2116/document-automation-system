@@ -25,12 +25,35 @@ import pageSpec from '../../shared/documentPageSpec.json';
  * clipped into fixed-size pages.
  */
 
-const PAGE_W     = pageSpec.pageWidthPx;    // 794
-const PAGE_H     = pageSpec.pageHeightPx;   // 1123
-const PAGE_PAD   = pageSpec.pagePaddingPx;  // 96  (1-inch Word margin)
-const CONTENT_W  = PAGE_W  - PAGE_PAD * 2; // 602
-const CONTENT_H  = PAGE_H  - PAGE_PAD * 2; // 931
-const PAGE_GAP   = 16;                      // gap between pages in the viewer
+const PAGE_GAP = 16; // gap between pages in the viewer
+
+function resolvePageDimensions(data) {
+  const orientationKey =
+    String(data?.page_orientation || data?.pageOrientation || 'portrait').trim().toLowerCase() === 'landscape'
+      ? 'landscape'
+      : 'portrait';
+  const entry = (pageSpec.orientations && pageSpec.orientations[orientationKey]) || {
+    label: orientationKey === 'landscape' ? 'Landscape' : 'Portrait',
+    dimensionsLabel: orientationKey === 'landscape' ? '297 × 210 mm' : '210 × 297 mm',
+    pageWidthPx: orientationKey === 'landscape' ? 1123 : pageSpec.pageWidthPx,
+    pageHeightPx: orientationKey === 'landscape' ? 794 : pageSpec.pageHeightPx,
+  };
+  const PAGE_W = entry.pageWidthPx;
+  const PAGE_H = entry.pageHeightPx;
+  const PAGE_PAD = pageSpec.pagePaddingPx;
+  const CONTENT_W = PAGE_W - PAGE_PAD * 2;
+  const CONTENT_H = PAGE_H - PAGE_PAD * 2;
+  return {
+    orientationKey,
+    orientationLabel: entry.label,
+    dimensionsLabel: entry.dimensionsLabel,
+    PAGE_W,
+    PAGE_H,
+    PAGE_PAD,
+    CONTENT_W,
+    CONTENT_H,
+  };
+}
 
 function cleanViewerHtml(rawHtml) {
   if (!rawHtml) return '';
@@ -140,6 +163,16 @@ export default function TemplateViewer({ data }) {
   const [pageCount,      setPageCount]      = useState(1);
   const [userZoomDelta,  setUserZoomDelta]  = useState(0);
 
+  const {
+    orientationLabel,
+    dimensionsLabel,
+    PAGE_W,
+    PAGE_H,
+    PAGE_PAD,
+    CONTENT_W,
+    CONTENT_H,
+  } = resolvePageDimensions(data);
+
   /* ── Measure container to compute auto-fit zoom ── */
   useEffect(() => {
     const measure = () => {
@@ -169,7 +202,7 @@ export default function TemplateViewer({ data }) {
     const ro = new ResizeObserver(measure);
     if (ghostRef.current) ro.observe(ghostRef.current);
     return () => ro.disconnect();
-  }, [data]);
+  }, [data, CONTENT_W, CONTENT_H]);
 
   if (!data) return null;
 
@@ -341,6 +374,13 @@ export default function TemplateViewer({ data }) {
           borderRadius: 6, padding: '3px 10px', flexShrink: 0,
         }}>
           {pageCount} page{pageCount !== 1 ? 's' : ''}
+        </span>
+        <span style={{
+          fontSize: '0.78rem', color: 'var(--text-secondary)', fontWeight: 500,
+          background: 'var(--bg-subtle)', border: '1px solid var(--border)',
+          borderRadius: 6, padding: '3px 10px', flexShrink: 0,
+        }}>
+          A4 {orientationLabel} ({dimensionsLabel})
         </span>
       </div>
 
