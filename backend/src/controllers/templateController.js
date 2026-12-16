@@ -54,7 +54,7 @@ async function listTemplates(req, res) {
 
     const [rows] = await pool.query(
       `SELECT t.id, t.name, t.category, t.description, t.version, t.status,
-              t.watermark_text, t.data_source_table, t.data_source_connection_id,
+              t.watermark_text, t.page_orientation, t.data_source_table, t.data_source_connection_id,
               t.workflow_config, t.created_at, t.updated_at, u.full_name AS created_by_name
        FROM templates t
        LEFT JOIN users u ON u.id = t.created_by
@@ -276,12 +276,27 @@ async function savePlaceholders(connection, templateId, headerHtml, bodyHtml, fo
 }
 
 /**
+ * Validates and normalizes A4 page orientation ('portrait' | 'landscape').
+ * Defaults to 'portrait' when omitted/null for backward compatibility.
+ */
+function normalizePageOrientation(raw, fallback = 'portrait') {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, value: fallback === 'landscape' ? 'landscape' : 'portrait' };
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized !== 'portrait' && normalized !== 'landscape') {
+    return { ok: false, message: 'Page orientation must be either "portrait" or "landscape".' };
+  }
+  return { ok: true, value: normalized };
+}
+
+/**
  * POST /api/templates  (FR-001, FR-002, FR-008)
  */
 async function createTemplate(req, res) {
   const {
     name, category, description, header_html, body_html, footer_html,
-    watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
+    watermark_text, page_orientation, data_source_table, data_source_connection_id, data_source_config, logo_path,
     workflow_config,
   } = req.body;
 
@@ -292,6 +307,11 @@ async function createTemplate(req, res) {
   const watermarkCheck = normalizeWatermarkText(watermark_text);
   if (!watermarkCheck.ok) {
     return res.status(400).json({ success: false, message: watermarkCheck.message });
+  }
+
+  const orientationCheck = normalizePageOrientation(page_orientation, 'portrait');
+  if (!orientationCheck.ok) {
+    return res.status(400).json({ success: false, message: orientationCheck.message });
   }
 
   try {
@@ -309,12 +329,12 @@ async function createTemplate(req, res) {
     const [rows] = await pool.query(
       `INSERT INTO templates
         (name, category, description, version, header_html, body_html, footer_html,
-         watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
+         watermark_text, page_orientation, data_source_table, data_source_connection_id, data_source_config, logo_path,
          workflow_config, status, created_by)
-       VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'active', $13)
+       VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14)
        RETURNING id, version`,
       [name, category, description || null, header_html || '', body_html || '', footer_html || '',
-        watermarkCheck.value, data_source_table || null, data_source_connection_id || null,
+        watermarkCheck.value, orientationCheck.value, data_source_table || null, data_source_connection_id || null,
         data_source_config ? (typeof data_source_config === 'string' ? data_source_config : JSON.stringify(data_source_config)) : null,
         logo_path || null,
         workflow_config ? JSON.stringify(workflow_config) : null,
@@ -371,7 +391,7 @@ async function updateTemplate(req, res) {
   const { id } = req.params;
   const {
     name, category, description, header_html, body_html, footer_html,
-    watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
+    watermark_text, page_orientation, data_source_table, data_source_connection_id, data_source_config, logo_path,
     workflow_config,
   } = req.body;
 
@@ -392,6 +412,11 @@ async function updateTemplate(req, res) {
     }
     const existing = existingRows[0];
 
+    const orientationCheck = normalizePageOrientation(page_orientation, existing.page_orientation || 'portrait');
+    if (!orientationCheck.ok) {
+      return res.status(400).json({ success: false, message: orientationCheck.message });
+    }
+
     // For editing/updating an existing template, do not restrict or ask to change the template name.
     // Name uniqueness check applies strictly when creating a new template (createTemplate).
 
@@ -399,15 +424,15 @@ async function updateTemplate(req, res) {
     const [rows] = await pool.query(
       `INSERT INTO templates
         (name, category, description, version, parent_template_id, header_html, body_html, footer_html,
-         watermark_text, data_source_table, data_source_connection_id, data_source_config, logo_path,
+         watermark_text, page_orientation, data_source_table, data_source_connection_id, data_source_config, logo_path,
          workflow_config, status, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
        RETURNING id, version`,
       [
         name, category, description || null,
         existing.version + 1, existing.id,
         header_html || '', body_html || '', footer_html || '',
-        watermarkCheck.value, data_source_table || null, data_source_connection_id || null,
+        watermarkCheck.value, orientationCheck.value, data_source_table || null, data_source_connection_id || null,
         data_source_config ? (typeof data_source_config === 'string' ? data_source_config : JSON.stringify(data_source_config)) : (existing.data_source_config || null),
         logo_path || null,
         workflow_config ? JSON.stringify(workflow_config) : null,
