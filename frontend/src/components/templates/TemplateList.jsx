@@ -95,6 +95,9 @@ export default function TemplateList() {
           <div className="template-card-meta">
             <span className="template-card-meta-item"><strong>Version</strong> v{t.version}</span>
             <span className="template-card-meta-item">
+              <strong>Layout</strong> {String(t.page_orientation || 'portrait').toLowerCase() === 'landscape' ? 'Landscape' : 'Portrait'}
+            </span>
+            <span className="template-card-meta-item">
               <strong>Status</strong> <span className={`status-badge status-${t.status}`}>{t.status}</span>
             </span>
             <span className="template-card-meta-item"><strong>Updated</strong> {new Date(t.updated_at).toLocaleDateString()}</span>
