@@ -179,6 +179,7 @@ export default function TemplateForm({
   // RichTextEditor's insertBlockRef prop). Used so "Add Signature Field" can
   // inject the locked placeholder HTML into the footer without requiring the
   // editor to be focused or the admin to place the cursor first.
+  const bodyInsertRef = useRef(null);
   const footerInsertRef = useRef(null);
 
   /**
@@ -356,12 +357,12 @@ export default function TemplateForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataSourceTable, isExternalSource, dataSourceConnectionId]);
 
-  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [uploadingSection, setUploadingSection] = useState(null);
 
-  const handleLogoUpload = async (e) => {
+  const handleSectionUpload = async (section, e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setUploadingLogo(true);
+    setUploadingSection(section);
     try {
       // Read file as base64 data URL so it displays immediately and visibly
       const dataUrl = await new Promise((resolve, reject) => {
@@ -377,18 +378,34 @@ export default function TemplateForm({
         const res = await templateService.uploadLogo(file);
         serverUrl = res?.data?.url;
       } catch (uploadErr) {
-        console.warn('[TemplateForm] Server logo upload non-fatal:', uploadErr.message);
+        console.warn('[TemplateForm] Server image upload non-fatal:', uploadErr.message);
       }
 
-      // Use dataUrl for immediate visibility in editor, preview, and PDF
       const imgSrc = dataUrl || serverUrl;
-      const html = `<span class="rte-image-wrap" contenteditable="false" style="display:inline-block;width:180px;resize:both;overflow:hidden;max-width:100%;border:1px dashed transparent;"><img src="${imgSrc}" style="width:100%;height:100%;display:block;" alt="Logo / Signature" /></span>&nbsp;`;
-      setHeaderHtml((prev) => `${html}${prev || ''}`);
-      showToast('Logo / Signature added and visible — drag its corner to resize, or use the align buttons above.', 'success');
+      const html = `<span class="rte-image-wrap rte-signature-wrap" data-signature-image="true" contenteditable="false" style="display:inline-block;width:180px;overflow:hidden;max-width:100%;border:1px dashed transparent;page-break-inside:avoid !important;break-inside:avoid !important;"><img src="${imgSrc}" style="width:100%;height:100%;display:block;" alt="Logo / Signature" /></span>&nbsp;`;
+
+      if (section === 'header') {
+        setHeaderHtml((prev) => `${html}${prev || ''}`);
+      } else if (section === 'body') {
+        if (bodyInsertRef.current) {
+          bodyInsertRef.current(html);
+        } else {
+          setBodyHtml((prev) => `${prev || ''}${html}`);
+        }
+      } else if (section === 'footer') {
+        if (footerInsertRef.current) {
+          footerInsertRef.current(html);
+        } else {
+          setFooterHtml((prev) => `${prev || ''}${html}`);
+        }
+      }
+
+      const sectionLabel = section.charAt(0).toUpperCase() + section.slice(1);
+      showToast(`Logo / Signature added to ${sectionLabel} — click it to resize from any side or corner, or use the align buttons.`, 'success');
     } catch (err) {
-      showToast(err.message || 'Logo upload failed.', 'error');
+      showToast(err.message || 'Logo / Signature upload failed.', 'error');
     } finally {
-      setUploadingLogo(false);
+      setUploadingSection(null);
       e.target.value = '';
     }
   };
@@ -647,55 +664,74 @@ export default function TemplateForm({
         <div className="rte-header-row">
           <label>Header <span className="required-mark">*</span></label>
           <label className="btn-secondary logo-upload-btn">
-            {uploadingLogo ? 'Uploading…' : '+ Upload Logo / Signature'}
-            <input type="file" accept="image/*" onChange={handleLogoUpload} disabled={uploadingLogo} style={{ display: 'none' }} />
+            {uploadingSection === 'header' ? 'Uploading…' : '+ Upload Logo / Signature'}
+            <input type="file" accept="image/*" onChange={(e) => handleSectionUpload('header', e)} disabled={Boolean(uploadingSection)} style={{ display: 'none' }} />
           </label>
         </div>
         <RichTextEditor value={headerHtml} onChange={setHeaderHtml} availableFields={fields} region="header" orientation={pageOrientation} />
       </div>
 
       <div className="form-field">
-        <label>Body <span className="required-mark">*</span></label>
-        <RichTextEditor value={bodyHtml} onChange={setBodyHtml} availableFields={fields} region="body" orientation={pageOrientation} />
+        <div className="rte-header-row">
+          <label>Body <span className="required-mark">*</span></label>
+          <label className="btn-secondary logo-upload-btn">
+            {uploadingSection === 'body' ? 'Uploading…' : '+ Upload Logo / Signature'}
+            <input type="file" accept="image/*" onChange={(e) => handleSectionUpload('body', e)} disabled={Boolean(uploadingSection)} style={{ display: 'none' }} />
+          </label>
+        </div>
+        <RichTextEditor
+          value={bodyHtml}
+          onChange={setBodyHtml}
+          availableFields={fields}
+          region="body"
+          orientation={pageOrientation}
+          insertBlockRef={bodyInsertRef}
+        />
       </div>
 
       <div className="form-field">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 10 }}>
+        <div className="rte-header-row">
           <label style={{ marginBottom: 0 }}>Footer <span className="required-mark">*</span></label>
-          {workflow.enabled && workflow.userSignature && (
-            <button
-              type="button"
-              onClick={handleAddSignatureField}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: 6,
-                padding: '0 12px', height: 32, fontSize: '0.78rem', fontWeight: 600,
-                background: signatureFieldCount > 0 ? 'var(--brand-light, #EFF6FF)' : 'var(--brand, #0856C3)',
-                color: signatureFieldCount > 0 ? 'var(--brand, #0856C3)' : '#fff',
-                border: signatureFieldCount > 0 ? '1px solid var(--brand, #0856C3)' : 'none',
-                borderRadius: 6, cursor: 'pointer', fontFamily: 'inherit',
-                transition: 'background .15s',
-              }}
-              title={signatureFieldCount > 0 ? "A signature field is already placed. Click to verify." : "Insert signature field into the footer."}
-            >
-              {signatureFieldCount > 0 ? (
-                <>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                    strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <polyline points="20 6 9 17 4 12"/>
-                  </svg>
-                  Signature Field in Place (1)
-                </>
-              ) : (
-                <>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                    strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-                  </svg>
-                  Add Signature Field
-                </>
-              )}
-            </button>
-          )}
+          <div className="rte-section-upload-actions">
+            <label className="btn-secondary logo-upload-btn">
+              {uploadingSection === 'footer' ? 'Uploading…' : '+ Upload Logo / Signature'}
+              <input type="file" accept="image/*" onChange={(e) => handleSectionUpload('footer', e)} disabled={Boolean(uploadingSection)} style={{ display: 'none' }} />
+            </label>
+            {workflow.enabled && workflow.userSignature && (
+              <button
+                type="button"
+                onClick={handleAddSignatureField}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 6,
+                  padding: '0 12px', height: 32, fontSize: '0.78rem', fontWeight: 600,
+                  background: signatureFieldCount > 0 ? 'var(--brand-light, #EFF6FF)' : 'var(--brand, #0856C3)',
+                  color: signatureFieldCount > 0 ? 'var(--brand, #0856C3)' : '#fff',
+                  border: signatureFieldCount > 0 ? '1px solid var(--brand, #0856C3)' : 'none',
+                  borderRadius: 6, cursor: 'pointer', fontFamily: 'inherit',
+                  transition: 'background .15s',
+                }}
+                title={signatureFieldCount > 0 ? "A signature field is already placed. Click to verify." : "Insert signature field into the footer."}
+              >
+                {signatureFieldCount > 0 ? (
+                  <>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                      strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <polyline points="20 6 9 17 4 12"/>
+                    </svg>
+                    Signature Field in Place (1)
+                  </>
+                ) : (
+                  <>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                      strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+                    </svg>
+                    Add Signature Field
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
         <RichTextEditor
           value={footerHtml}
