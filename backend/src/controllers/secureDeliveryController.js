@@ -2460,6 +2460,7 @@ async function workflowSign(req, res) {
           deliveryVerificationQrHtml: updatedPieces.deliveryVerificationQrHtml || '',
           watermarkText: resolveWatermarkForStatus('delivered', updatedPieces.watermarkText),
           signatureHtml:            approverSigHtml,
+          pageOrientation:          updatedPieces.pageOrientation || 'portrait',
         });
 
         const newBuffer = await htmlToPdfBuffer(fullHtml);
