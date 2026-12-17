@@ -1,4 +1,6 @@
 const { pool } = require('../config/db');
+const { buildFileName } = require('../utils/fileStorage');
+const { signDocViewToken } = require('../utils/jwt');
 
 /**
  * GET /api/audit-logs?doc_id=&doc_uuid=&user_id=&action=&from=&to=
@@ -332,13 +334,19 @@ async function searchDocuments(req, res) {
               gd.verification_code, gd.finalized_at, gd.is_locked,
               gd.recipient_name, gd.recipient_email,
               gd.archive_status, gd.deleted_at, gd.template_id, gd.generated_by, t.data_source_table,
+              gd.metadata->>'fileName' AS meta_file_name,
               t.name AS template_name, t.category AS template_category, COALESCE(u.full_name, 'Unknown Generator') AS generated_by_name,
               latest_sr.approver_id, approver_u.full_name AS approver_name,
               latest_sr.status AS signature_status, latest_sr.rejection_reason,
               latest_sr.created_at AS sent_for_approval_at, latest_sr.approved_at,
               EXTRACT(EPOCH FROM (latest_sr.approved_at - latest_sr.created_at))/60 AS approval_time_minutes,
-              latest_dd.recipient_email AS delivered_to, latest_dd.sent_at AS delivered_at,
-              latest_dd.email_status AS delivery_email_status
+              latest_dd.id AS latest_delivery_id,
+              latest_dd.recipient_email AS delivered_to, latest_dd.recipient_name AS delivered_to_name,
+              latest_dd.sent_at AS delivered_at, latest_dd.email_status AS delivery_email_status,
+              latest_dd.ownership_status, latest_dd.downloaded_at,
+              latest_dd.workflow_acknowledged_at, latest_dd.workflow_user_signed_at,
+              latest_dd.workflow_completed_at, latest_dd.workflow_response,
+              latest_dd.workflow_signature_data
        FROM generated_docs gd
        JOIN templates t ON t.id = gd.template_id
        LEFT JOIN users u ON u.id = gd.generated_by
@@ -352,10 +360,19 @@ async function searchDocuments(req, res) {
        ) latest_sr ON true
        LEFT JOIN users approver_u ON approver_u.id = latest_sr.approver_id
        LEFT JOIN LATERAL (
-         SELECT dd2.id, dd2.recipient_email, dd2.sent_at, dd2.email_status
+         SELECT dd2.id, dd2.recipient_email, dd2.recipient_name, dd2.sent_at, dd2.email_status,
+                dd2.ownership_status, dd2.downloaded_at,
+                dd2.workflow_acknowledged_at, dd2.workflow_user_signed_at,
+                dd2.workflow_completed_at, dd2.workflow_response, dd2.workflow_signature_data
          FROM document_deliveries dd2
-         WHERE dd2.doc_id = gd.id AND dd2.email_status = 'sent'
-         ORDER BY dd2.sent_at DESC, dd2.id DESC
+         WHERE dd2.doc_id = gd.id
+           AND (dd2.email_status = 'sent'
+                OR dd2.workflow_completed_at IS NOT NULL
+                OR dd2.workflow_user_signed_at IS NOT NULL
+                OR dd2.workflow_acknowledged_at IS NOT NULL
+                OR dd2.workflow_response IS NOT NULL)
+         ORDER BY (dd2.workflow_completed_at IS NOT NULL OR dd2.workflow_user_signed_at IS NOT NULL OR dd2.workflow_acknowledged_at IS NOT NULL OR dd2.workflow_response IS NOT NULL) DESC,
+                  dd2.sent_at DESC NULLS LAST, dd2.id DESC
          LIMIT 1
        ) latest_dd ON true
        ${whereClause}
@@ -363,9 +380,27 @@ async function searchDocuments(req, res) {
       params
     );
     
-    console.log(`[audit] searchDocuments: Found ${rows.length} document(s) for user ${generated_by || 'all'}`);
+    const enrichedRows = rows.map((row) => {
+      const dateObj = row.generated_at ? new Date(row.generated_at) : new Date();
+      const rawName = (row.meta_file_name && row.meta_file_name !== 'document.pdf')
+        ? row.meta_file_name
+        : buildFileName(row.template_name || 'Document', row.record_identifier || row.doc_uuid || String(row.id), dateObj);
+      const friendlyName = String(rawName).trim().replace(/["\\\r\n/]/g, '_') || 'document.pdf';
+      let viewUrl = null;
+      if (req.user && !row.deleted_at) {
+        const viewToken = signDocViewToken({ id: req.user.id, role: req.user.role, docId: row.id });
+        viewUrl = `/api/documents/${row.id}/view/${encodeURIComponent(friendlyName)}?token=${encodeURIComponent(viewToken)}`;
+      }
+      return {
+        ...row,
+        file_name: friendlyName,
+        view_url: viewUrl,
+      };
+    });
+
+    console.log(`[audit] searchDocuments: Found ${enrichedRows.length} document(s) for user ${generated_by || 'all'}`);
     
-    return res.status(200).json({ success: true, message: 'Documents fetched.', data: rows });
+    return res.status(200).json({ success: true, message: 'Documents fetched.', data: enrichedRows });
   } catch (err) {
     console.error('[audit] search error:', err);
     console.error('[audit] error stack:', err.stack);
@@ -488,18 +523,29 @@ async function getDashboardTrends(req, res) {
  */
 async function getReportFilterOptions(req, res) {
   try {
-    // 1. Templates: dedupe by name
+    // 1. Templates: ONLY currently existing (non-deleted) templates that appear in current active documents
     const [templates] = await pool.query(
-      `SELECT MIN(id) AS id, name, MIN(category) AS category FROM templates WHERE deleted_at IS NULL GROUP BY name ORDER BY name ASC`
+      `SELECT MIN(t.id) AS id, t.name, MIN(t.category) AS category
+       FROM templates t
+       WHERE t.deleted_at IS NULL
+         AND EXISTS (
+           SELECT 1 FROM generated_docs gd
+           WHERE gd.template_id = t.id AND gd.deleted_at IS NULL
+         )
+       GROUP BY t.name
+       ORDER BY t.name ASC`
     );
 
-    // 2. Generators: Only list real users registered with the 'generator' role (active)
-    // Deduplicate so each person (e.g. Biruk Belay) appears only once in the dropdown.
+    // 2. Generators: ONLY current active users who generated current non-deleted documents (not all users)
     const [generators] = await pool.query(
-      `SELECT id, full_name, email
-       FROM users
-       WHERE role = 'generator' AND is_active = 1
-       ORDER BY full_name ASC`
+      `SELECT u.id, u.full_name, u.email
+       FROM users u
+       WHERE u.is_active = 1
+         AND EXISTS (
+           SELECT 1 FROM generated_docs gd
+           WHERE gd.generated_by = u.id AND gd.deleted_at IS NULL
+         )
+       ORDER BY u.full_name ASC`
     );
     const uniqueGenerators = [];
     const seenGenNames = new Set();
@@ -511,12 +557,18 @@ async function getReportFilterOptions(req, res) {
       }
     }
 
-    // 3. Approvers: Only list real users registered with the 'approver' role (active)
+    // 3. Approvers: ONLY current active approvers who appear on current non-deleted documents (not all approvers)
     const [approvers] = await pool.query(
-      `SELECT id, full_name, email
-       FROM users
-       WHERE role = 'approver' AND is_active = 1
-       ORDER BY full_name ASC`
+      `SELECT u.id, u.full_name, u.email
+       FROM users u
+       WHERE u.is_active = 1
+         AND EXISTS (
+           SELECT 1
+           FROM signature_requests sr
+           JOIN generated_docs gd ON gd.id = sr.doc_id
+           WHERE sr.approver_id = u.id AND gd.deleted_at IS NULL
+         )
+       ORDER BY u.full_name ASC`
     );
     const uniqueApprovers = [];
     const seenAppNames = new Set();
