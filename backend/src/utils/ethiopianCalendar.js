@@ -19,11 +19,26 @@ function isGregorianLeap(year) {
   return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }
 
-/** Returns { year, month, day, monthName } for the Ethiopian calendar date matching `gDate`. */
+const ETHIOPIA_TIMEZONE = 'Africa/Addis_Ababa';
+
+function getAddisYmd(gDate) {
+  const d = gDate instanceof Date ? gDate : new Date(gDate);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: ETHIOPIA_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(d);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = parseInt(p.value, 10);
+  }
+  return { gYear: map.year, gMonth: map.month, gDay: map.day };
+}
+
+/** Returns { year, month, day, monthName } for the Ethiopian calendar date matching `gDate` in Africa/Addis_Ababa. */
 function toEthiopian(gDate) {
-  const gYear = gDate.getFullYear();
-  const gMonth = gDate.getMonth() + 1;
-  const gDay = gDate.getDate();
+  const { gYear, gMonth, gDay } = getAddisYmd(gDate);
 
   // Ethiopian new year (Meskerem 1) falls on Sept 12 in the Gregorian year immediately
   // preceding a Gregorian leap year, Sept 11 otherwise.
@@ -74,8 +89,37 @@ function formatEthiopianDateAmharic(gDate) {
 
 /** e.g. "August 19, 2026 G.C." */
 function formatGregorianDate(gDate) {
-  const formatted = gDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+  const d = gDate instanceof Date ? gDate : new Date(gDate);
+  const formatted = d.toLocaleDateString('en-US', {
+    timeZone: ETHIOPIA_TIMEZONE,
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
   return `${formatted} G.C.`;
 }
 
-module.exports = { toEthiopian, formatEthiopianDate, formatEthiopianDateAmharic, formatGregorianDate };
+function formatEthiopianDateTime(value, opts = {}) {
+  if (!value) return '';
+  try {
+    const d = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleString('en-US', {
+      timeZone: ETHIOPIA_TIMEZONE,
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      ...opts,
+    });
+  } catch {
+    return String(value);
+  }
+}
+
+module.exports = {
+  ETHIOPIA_TIMEZONE,
+  toEthiopian,
+  formatEthiopianDate,
+  formatEthiopianDateAmharic,
+  formatGregorianDate,
+  formatEthiopianDateTime,
+};
