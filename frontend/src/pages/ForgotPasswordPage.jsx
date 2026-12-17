@@ -72,7 +72,7 @@ export default function ForgotPasswordPage() {
               to="/login"
               className="inline-flex items-center justify-center w-full h-[38px] px-4 text-sm font-semibold rounded-md bg-[#0856C3] hover:bg-[#06449E] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] text-white transition-colors"
             >
-              Back to Login
+              Back
             </Link>
           </div>
         ) : (
@@ -132,7 +132,7 @@ export default function ForgotPasswordPage() {
                 to="/login"
                 className="text-sm font-semibold text-[#0856C3] dark:text-[#60A5FA] hover:text-[#06449E] dark:hover:text-[#93C5FD] hover:underline transition-colors"
               >
-                Back to Login
+                Back
               </Link>
             </div>
           </div>
