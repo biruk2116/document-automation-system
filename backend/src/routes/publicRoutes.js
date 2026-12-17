@@ -2,7 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const router = express.Router();
 const { downloadViaToken } = require('../controllers/deliveryController');
-const { verifyDocument, publicVerifyByCode, getPublicCaCertificate, getPublicCrl } = require('../controllers/verifyController');
+const { verifyDocument, verifyUploadedPdfEndpoint, publicVerifyByCode, getPublicCaCertificate, getPublicCrl } = require('../controllers/verifyController');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const {
   viewDocumentByToken,
@@ -110,6 +110,7 @@ const verifyRateLimiter = createRateLimiter({
 
 // Single canonical public verification method: Unique Verification Code only
 router.get('/public/verify/:verificationCode', verifyRateLimiter, publicVerifyByCode);
+router.post('/public/verify-pdf', verifyRateLimiter, upload.single('file'), verifyUploadedPdfEndpoint);
 router.get('/public/ca-certificate', getPublicCaCertificate);
 router.get('/public/crl', getPublicCrl);
 
