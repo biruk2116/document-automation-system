@@ -1984,23 +1984,23 @@ async function rejectRequest(req, res) {
   const id = parseInt(req.params.id, 10);
   const { rejection_category, rejection_explanation, allow_resubmission } = req.body;
 
-  if (!rejection_category || !REJECTION_REASONS[rejection_category]) {
+  if (!rejection_explanation || !String(rejection_explanation).trim()) {
     return res.status(400).json({
       success: false,
-      message: `Invalid rejection reason. Must be one of: ${Object.keys(REJECTION_REASONS).join(', ')}`,
+      message: 'Rejection reason is required and must explain the decision clearly.',
     });
   }
 
-  if (!rejection_explanation || !rejection_explanation.trim()) {
-    return res.status(400).json({
-      success: false,
-      message: 'Rejection explanation is required and must explain the decision clearly.',
-    });
-  }
-
+  const normalizedCategory =
+    rejection_category && REJECTION_REASONS[rejection_category]
+      ? rejection_category
+      : 'other';
   const resubmissionAllowed = allow_resubmission === true || allow_resubmission === 'true';
-  const categoryLabel = REJECTION_REASONS[rejection_category];
-  const cleanExplanation = rejection_explanation.trim();
+  const cleanExplanation = String(rejection_explanation).trim();
+  const categoryLabel =
+    rejection_category && REJECTION_REASONS[rejection_category] && normalizedCategory !== 'other'
+      ? REJECTION_REASONS[normalizedCategory]
+      : cleanExplanation;
 
   try {
     const [drRows] = await pool.query('SELECT * FROM document_requests WHERE id = ?', [id]);
@@ -2022,7 +2022,7 @@ async function rejectRequest(req, res) {
            reviewed_at = CURRENT_TIMESTAMP,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [rejection_category, categoryLabel, cleanExplanation, resubmissionAllowed, req.user.id, id]
+      [normalizedCategory, categoryLabel, cleanExplanation, resubmissionAllowed, req.user.id, id]
     );
 
     // Record immutable history
@@ -2032,9 +2032,9 @@ async function rejectRequest(req, res) {
       toStatus: 'Rejected',
       changedBy: req.user.id,
       actionName: 'REQUEST_REJECTED',
-      userFacingMessage: `Request rejected: ${categoryLabel}. Explanation: ${cleanExplanation}`,
-      internalNotes: `Reason Category: ${rejection_category}. Allow Resubmission: ${resubmissionAllowed}`,
-      metadata: { rejectionCategory: rejection_category, allowResubmission: resubmissionAllowed },
+      userFacingMessage: `Request rejected: ${cleanExplanation}`,
+      internalNotes: `Rejection Reason: ${cleanExplanation}. Allow Resubmission: ${resubmissionAllowed}`,
+      metadata: { rejectionCategory: normalizedCategory, allowResubmission: resubmissionAllowed },
     });
 
     // Notify Recipient
@@ -2054,7 +2054,7 @@ async function rejectRequest(req, res) {
       details: {
         requestId: id,
         requestNumber: dr.request_number,
-        rejectionCategory: rejection_category,
+        rejectionCategory: normalizedCategory,
         allowResubmission: resubmissionAllowed,
       },
       req,
@@ -2744,13 +2744,14 @@ async function deleteRequest(req, res) {
     }
 
     const isAdmin = ['super_admin', 'system_admin'].includes(req.user.role);
-    if (!isAdmin && Number(dr.user_id) !== Number(req.user.id)) {
+    const isAssignedGenerator = req.user.role === 'generator' && Number(dr.assigned_to) === Number(req.user.id);
+    if (!isAdmin && !isAssignedGenerator && Number(dr.user_id) !== Number(req.user.id)) {
       return res.status(403).json({ success: false, message: 'You are not authorized to delete this request.' });
     }
 
     const newStatus = isAdmin ? 'Archived' : 'Cancelled';
 
-    const updateSql = isAdmin
+    const updateSql = (isAdmin || isAssignedGenerator)
       ? `UPDATE document_requests
          SET deleted_at = CURRENT_TIMESTAMP,
              status = ?,
@@ -2761,7 +2762,7 @@ async function deleteRequest(req, res) {
              status = ?,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND user_id = ? AND deleted_at IS NULL`;
-    const updateParams = isAdmin ? [newStatus, id] : [newStatus, id, req.user.id];
+    const updateParams = (isAdmin || isAssignedGenerator) ? [newStatus, id] : [newStatus, id, req.user.id];
 
     const [delRes] = await pool.query(updateSql, updateParams);
     if (!delRes || delRes.affectedRows === 0) {
