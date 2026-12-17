@@ -4,6 +4,7 @@ import logo from '../assets/logo.svg';
 import { getPublicRejectionReview, autoLoginForRejectionReview } from '../services/publicService';
 import { setAuthToken } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 
 // ── Inline SVG icons ──────────────────────────────────────────────────────────
 function WarningIcon({ size = 20, color = '#DC2626' }) {
@@ -205,7 +206,7 @@ export default function RejectionReviewPage() {
                 <p style={{ margin: 0, fontWeight: 600, fontSize: '0.95rem' }}>{data.recipientName}</p>
                 {data.rejectedAt && (
                   <p style={{ margin: '2px 0 0', fontSize: '0.82rem', color: '#475569' }}>
-                    {new Date(data.rejectedAt).toLocaleString()}
+                    {formatEthiopianDateTime(data.rejectedAt)}
                   </p>
                 )}
               </div>
