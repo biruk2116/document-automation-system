@@ -7,7 +7,7 @@ const { generateOtp, hashOtp, verifyOtp, otpExpiryDate, lockoutExpiryDate, MAX_O
 const { generateSecureToken, hashToken, tokenExpiryDate } = require('../utils/secureDeliveryToken');
 const { validateRecipientEmail, validateEmailMatchesRecord } = require('../utils/recipientValidation');
 const { embedSignatureIntoPdf } = require('../utils/signatureEmbedder');
-const { sha256 } = require('../utils/documentIntegrity');
+const { sha256, buildApprovalFooterWithQrHtml } = require('../utils/documentIntegrity');
 const { 
   assembleDocumentHtml, 
   resolveWatermarkForStatus, 
@@ -17,9 +17,101 @@ const {
 } = require('../utils/documentAssembler');
 const { htmlToPdfBuffer } = require('../utils/pdfGenerator');
 const { STORAGE_ROOT } = require('../utils/fileStorage');
+const { getOrCreateApproverCertificate } = require('../utils/approverCertificateService');
+const { signPdfDocument, verifyPdfFileOrBuffer } = require('../utils/pdfCryptoSigner');
 require('dotenv').config();
 
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
+
+/**
+ * Cryptographically signs a generated/modified PDF buffer as the VERY LAST STEP
+ * using the document's Approver certificate + full DAS Root CA chain, verifies
+ * integrity/chain/expiry against das-root-ca.crt, and writes to disk only if valid.
+ */
+async function signAndVerifyDeliveredPdf({ doc, pdfBuffer, targetPath, renderedHtmlFooter = true }) {
+  const approverId = doc.signed_by || doc.finalized_by || null;
+  let approver = null;
+  if (approverId) {
+    const [uRows] = await pool.query('SELECT id, full_name, email, role FROM users WHERE id = ? LIMIT 1', [approverId]);
+    approver = uRows[0] || null;
+  }
+  if (!approver) {
+    const [dsRows] = await pool.query(
+      `SELECT u.id, u.full_name, u.email, u.role
+       FROM digital_signatures ds
+       JOIN users u ON u.id = ds.signer_id
+       WHERE ds.doc_id = ?
+       ORDER BY ds.id DESC LIMIT 1`,
+      [doc.id]
+    );
+    approver = dsRows[0] || null;
+  }
+  if (!approver) {
+    const [srRows] = await pool.query(
+      `SELECT u.id, u.full_name, u.email, u.role
+       FROM signature_requests sr
+       JOIN users u ON u.id = sr.approver_id
+       WHERE sr.doc_id = ? AND sr.status = 'approved'
+       ORDER BY sr.id DESC LIMIT 1`,
+      [doc.id]
+    );
+    approver = srRows[0] || null;
+  }
+  if (!approver) {
+    throw new Error(`Cannot cryptographically sign PDF for doc #${doc.id}: no approved signer record found.`);
+  }
+
+  const approverCert = await getOrCreateApproverCertificate(approver);
+  if (!approverCert || !approverCert.p12Buffer || !approverCert.passphrase) {
+    throw new Error(`Signing credentials unavailable for approver ${approver.full_name} (ID: ${approver.id}).`);
+  }
+  if (Number(approverCert.isRevoked) === 1 || new Date(approverCert.validTo) <= new Date()) {
+    throw new Error(`Approver certificate (serial ${approverCert.serialNumber}) is revoked or expired.`);
+  }
+
+  const approverRoleFormatted = approver.role
+    ? approver.role.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase())
+    : 'Authorized Approver';
+
+  const signResult = await signPdfDocument({
+    pdfBuffer,
+    approverCert,
+    signerName: approver.full_name,
+    approverRole: approverRoleFormatted,
+    signingTime: new Date(),
+    verificationCode: doc.verification_code || '',
+    publicVerifyUrl: doc.verification_code ? `${CLIENT_URL}/verify/${encodeURIComponent(doc.verification_code)}` : '',
+    enableVisibleSignature: !renderedHtmlFooter,
+    reason: 'Formal Document Approval and Cryptographic Authentication',
+    location: 'Document Automation System (DAS)',
+    contactInfo: approver.email || approverCert.issuerDn,
+  });
+
+  const verification = await verifyPdfFileOrBuffer(signResult.signedPdfBuffer);
+  if (!verification.verified || !verification.integrityOk || !verification.chainOk || !verification.certificateNotExpired) {
+    throw new Error(`Post-signing PDF verification failed: ${verification.message || verification.status}`);
+  }
+
+  fs.writeFileSync(targetPath, signResult.signedPdfBuffer);
+  console.log('[secureDelivery] ✓ Signed & verified recipient PDF written:', {
+    outputFilePath: targetPath,
+    subject: verification.subject,
+    issuer: verification.issuer,
+    serialNumber: verification.serialNumber,
+    hashAlgorithm: verification.hashAlgorithm,
+    integrityOk: verification.integrityOk,
+    chainOk: verification.chainOk,
+    certificateNotExpired: verification.certificateNotExpired,
+    fileHash: signResult.fileHash,
+  });
+
+  return {
+    signedBuffer: signResult.signedPdfBuffer,
+    fileHash: signResult.fileHash,
+    serialNumber: signResult.serialNumber,
+    verification,
+  };
+}
 
 /**
  * Resiliently resolves the document's PDF file path on disk:
@@ -58,7 +150,36 @@ async function resolveDocFilePath(doc) {
     }
   }
 
-  // 1. Direct path check
+  // 1. If recipient has a signed PDF copy stored in metadata, prefer that exact file
+  //    so both the recipient download and the Generator view display the user's
+  //    name and signature inside the document's signature field without modifying
+  //    the cryptographically sealed original on generated_docs.file_path.
+  if (meta.userSigned?.signedPdfPath) {
+    const candidateSignedPath = fs.existsSync(meta.userSigned.signedPdfPath)
+      ? meta.userSigned.signedPdfPath
+      : path.join(STORAGE_ROOT, path.basename(meta.userSigned.signedPdfPath));
+    if (fs.existsSync(candidateSignedPath)) {
+      const requiresCryptoSig = Boolean(doc.verification_code || ['final', 'signed', 'delivered'].includes(doc.status));
+      let hasByteRange = true;
+      if (requiresCryptoSig) {
+        try {
+          hasByteRange = fs.readFileSync(candidateSignedPath).includes('/ByteRange');
+        } catch {
+          hasByteRange = false;
+        }
+      }
+      if (hasByteRange) {
+        if (candidateSignedPath !== meta.userSigned.signedPdfPath) {
+          meta.userSigned.signedPdfPath = candidateSignedPath;
+          pool.query('UPDATE generated_docs SET metadata = ? WHERE id = ?', [JSON.stringify(meta), doc.id]).catch(() => {});
+        }
+        return candidateSignedPath;
+      }
+      console.warn('[secureDelivery] Ignoring unsigned recipient_signed copy on disk; falling back to cryptographically signed PDF:', candidateSignedPath);
+    }
+  }
+
+  // 2. Direct path check
   let existingPath = null;
   if (doc.file_path && fs.existsSync(doc.file_path)) {
     existingPath = doc.file_path;
@@ -71,8 +192,14 @@ async function resolveDocFilePath(doc) {
     }
   }
 
-  // 3. If file exists, check if recipient signature is required and present in the PDF
+  // 2. If file exists on disk:
+  //    - For cryptographically finalized/locked documents, NEVER regenerate from renderPieces
+  //      because rewriting the PDF would invalidate CMS/PKCS#7 signatures and SHA-256 verification.
+  //      Always return existingPath directly so both the recipient and the generator get the sealed PDF.
   if (existingPath) {
+    if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
+      return existingPath;
+    }
     if (meta.userSigned && (meta.userSigned.name || meta.userSigned.photo)) {
       try {
         const stat = fs.statSync(existingPath);
@@ -91,8 +218,27 @@ async function resolveDocFilePath(doc) {
     }
   }
 
-  // 3. Regenerate from metadata.renderPieces if available (never overwrite finalized/locked PDFs)
+  // Fallback for finalized/locked documents: check latest document_versions entry before giving up
   if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
+    try {
+      const [verRows] = await pool.query(
+        'SELECT file_path FROM document_versions WHERE doc_id = ? AND file_path IS NOT NULL ORDER BY version_number DESC LIMIT 1',
+        [doc.id]
+      );
+      for (const vr of verRows) {
+        if (vr.file_path && fs.existsSync(vr.file_path)) {
+          return vr.file_path;
+        }
+        if (vr.file_path) {
+          const verFallback = path.join(STORAGE_ROOT, path.basename(vr.file_path));
+          if (fs.existsSync(verFallback)) {
+            return verFallback;
+          }
+        }
+      }
+    } catch (verErr) {
+      console.warn('[secureDelivery] document_versions fallback error:', verErr.message);
+    }
     console.warn('[secureDelivery] Refusing to regenerate finalized/locked document from renderPieces:', doc.id);
     return null;
   }
@@ -1169,13 +1315,26 @@ async function downloadDeliveredDocument(req, res) {
     return res.status(410).json({ success: false, message: 'This document has already been downloaded. The link is no longer valid.' });
   }
   let filePath = await resolveDocFilePath(doc);
-  if (!filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
     return res.status(410).json({ success: false, message: 'The file is no longer available.' });
   }
 
-  // Do not regenerate if file already exists on disk — preserve the exact signed PDF with recipient signature
+  // Read the PDF bytes BEFORE marking the delivery as downloaded so an I/O failure never locks the recipient out.
+  let pdfBuffer;
+  try {
+    pdfBuffer = fs.readFileSync(filePath);
+    if (!pdfBuffer || pdfBuffer.length === 0) {
+      return res.status(410).json({ success: false, message: 'The document file is empty or unavailable.' });
+    }
+  } catch (readErr) {
+    console.error('[secureDelivery] Failed to read document PDF for download:', readErr);
+    return res.status(500).json({ success: false, message: 'Could not read document file for download.' });
+  }
 
   const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
+  const safeFileName = String(meta.fileName || `${doc.doc_uuid || 'document'}.pdf`)
+    .replace(/["\\\r\n]/g, '_')
+    .trim() || 'document.pdf';
 
   try {
     // BUG FIX: same race-closing pattern — two simultaneous GETs on this token
@@ -1199,9 +1358,30 @@ async function downloadDeliveredDocument(req, res) {
       emitRequestProgressUpdateByDocId(doc.id).catch(() => {});
     } catch { /* ignore */ }
 
+    // If the recipient skipped an optional respond step and jumped straight to Download, ensure the generator still receives the workflow completion notification.
+    if (!delivery.workflow_notify_sent_at && (delivery.workflow_user_signed_at || delivery.workflow_acknowledged_at || delivery.workflow_response)) {
+      let sigDataForNotify = null;
+      if (delivery.workflow_signature_data) {
+        try {
+          sigDataForNotify = typeof delivery.workflow_signature_data === 'string'
+            ? JSON.parse(delivery.workflow_signature_data)
+            : delivery.workflow_signature_data;
+        } catch { /* ignore */ }
+      }
+      _sendWorkflowCompleteNotification({
+        delivery,
+        doc,
+        triggerStep: delivery.workflow_user_signed_at ? 'sign' : 'acknowledge',
+        signatureData: sigDataForNotify,
+        req,
+      }).catch((notifyErr) => console.warn('[downloadDeliveredDocument] deferred notify error:', notifyErr.message));
+    }
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${meta.fileName || 'document.pdf'}"`);
-    fs.createReadStream(filePath).pipe(res);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+    res.send(pdfBuffer);
   } catch (err) {
     console.error('[secureDelivery] download error:', err);
     return res.status(500).json({ success: false, message: 'Failed to download the document.' });
@@ -1964,21 +2144,7 @@ async function _sendWorkflowCompleteNotification({ delivery, doc, triggerStep, s
         </div>`;
     }
 
-    let emailAttachments = undefined;
-    try {
-      const resolvedDocPath = await resolveDocFilePath(doc);
-      if (resolvedDocPath && fs.existsSync(resolvedDocPath)) {
-        const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
-        emailAttachments = [{
-          filename: meta.fileName || `${doc.doc_uuid}_signed.pdf`,
-          content: fs.readFileSync(resolvedDocPath),
-          contentType: 'application/pdf',
-        }];
-      }
-    } catch (attachErr) {
-      console.warn('[_sendWorkflowCompleteNotification] could not attach PDF:', attachErr.message);
-    }
-
+    // Send link-only notification so the Generator views the final document inside the system
     await sendMail({
       to: generator.email,
       subject: `Document ${doc.doc_uuid} — action completed by recipient`,
@@ -2002,15 +2168,14 @@ async function _sendWorkflowCompleteNotification({ delivery, doc, triggerStep, s
           <a href="${trackingUrl}"
              style="display:inline-block;padding:12px 24px;background:#2563EB;color:#fff;
                     border-radius:6px;text-decoration:none;font-weight:600;font-size:0.95rem;">
-            View Submitted Document
+            View Final Document in System
           </a>
         </p>
         <p style="font-size:0.82em;color:#64748B;margin-top:24px;">
-          This link is valid for 7 days and opens the submitted document and full
-          workflow result directly — no sign-in required.
+          This link is valid for 7 days and opens the final signed document and full
+          workflow result directly inside the system.
         </p>
       </div>`,
-      attachments: emailAttachments,
     });
 
     return true;
@@ -2164,15 +2329,16 @@ async function workflowSign(req, res) {
   }
   const { delivery, doc } = resolved;
 
-  // Idempotency guard - check if already signed using existing columns
-  if (delivery.signature_id) {
+  // Idempotency guard - check if already signed using actual workflow columns
+  if (delivery.workflow_user_signed_at && delivery.workflow_signature_data) {
     console.log('[workflowSign] Already signed, returning success');
-    return res.status(200).json({ 
-      success: true, 
+    return res.status(200).json({
+      success: true,
       message: 'Already signed.',
-      data: { 
-        signedAt: delivery.updated_at || new Date().toISOString(),
-        canDownload: true
+      data: {
+        signedAt: delivery.workflow_user_signed_at || delivery.updated_at || new Date().toISOString(),
+        canDownload: true,
+        documentSigned: true,
       }
     });
   }
@@ -2315,192 +2481,260 @@ async function workflowSign(req, res) {
       ? JSON.parse(doc.metadata) 
       : (doc.metadata || {});
 
-    // Protect cryptographically sealed / finalized PDFs from non-incremental rewrites that would invalidate CMS/PKCS#7 & SHA-256
-    if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
+    // Ensure STORAGE_ROOT exists
+    if (!fs.existsSync(STORAGE_ROOT)) {
+      fs.mkdirSync(STORAGE_ROOT, { recursive: true });
+    }
+    const isFinalSealedDoc = Boolean(doc.status === 'final' || doc.is_locked || doc.verification_code);
+    const shouldCryptoSignOutput = Boolean(
+      isFinalSealedDoc || doc.signed_by || doc.finalized_by || ['signed', 'delivered'].includes(doc.status)
+    );
+    const defaultFilename = isFinalSealedDoc
+      ? `recipient_signed_${doc.id}_${delivery.id}.pdf`
+      : (doc.file_path ? path.basename(doc.file_path) : `doc_${doc.id}_${doc.doc_uuid || Date.now()}.pdf`);
+    const targetPath = path.join(STORAGE_ROOT, defaultFilename);
+
+    // Resolve original sealed PDF (ignore any previous recipient_signed copy to sign cleanly from source)
+    let resolvedPath = null;
+    if (doc.file_path && fs.existsSync(doc.file_path)) {
+      resolvedPath = doc.file_path;
+    } else if (doc.file_path) {
+      const fpFallback = path.join(STORAGE_ROOT, path.basename(doc.file_path));
+      if (fs.existsSync(fpFallback)) resolvedPath = fpFallback;
+    }
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+      resolvedPath = await resolveDocFilePath(doc);
+    }
+
+    let embeddedRecipientPdf = false;
+    if (hasCoordinates && !signatureField.inFooter && resolvedPath && fs.existsSync(resolvedPath)) {
+      // ═══════════════════════════════════════════════════════════════════
+      // METHOD 1: Direct PDF coordinate-based embedding -> cryptographic re-seal as LAST step
+      // ═══════════════════════════════════════════════════════════════════
+      console.log('[workflowSign] Using PDF coordinate-based embedding at exact position:', {
+        page: signatureField.page,
+        x: signatureField.x,
+        y: signatureField.y,
+        width: signatureField.width,
+        height: signatureField.height,
+        isFinalSealedDoc,
+      });
+
+      const originalBuffer = fs.readFileSync(resolvedPath);
+      const rawEmbeddedBuffer = await embedSignatureIntoPdf(
+        originalBuffer,
+        signatureField,
+        nameToEmbed,
+        photoToEmbed
+      );
+
+      let finalHash;
+      if (shouldCryptoSignOutput) {
+        const signedRes = await signAndVerifyDeliveredPdf({
+          doc,
+          pdfBuffer: rawEmbeddedBuffer,
+          targetPath,
+          renderedHtmlFooter: true,
+        });
+        finalHash = signedRes.fileHash;
+      } else {
+        fs.writeFileSync(targetPath, rawEmbeddedBuffer);
+        finalHash = sha256(rawEmbeddedBuffer);
+      }
+      embeddedRecipientPdf = true;
+
+      meta.signatureEmbedded = true;
       meta.userSigned = {
         name: nameToEmbed,
         photo: photoToEmbed,
         signedAt,
-        preservedSealedPdf: true,
+        ...(isFinalSealedDoc
+          ? { preservedSealedPdf: true, signedPdfPath: targetPath, recipientSignedFileHash: finalHash }
+          : { recipientSignedFileHash: finalHash }),
+      };
+
+      if (isFinalSealedDoc) {
+        await pool.query(
+          'UPDATE generated_docs SET metadata = ? WHERE id = ?',
+          [JSON.stringify(meta), doc.id]
+        );
+      } else {
+        await pool.query(
+          'UPDATE generated_docs SET file_path = ?, file_hash = ?, metadata = ? WHERE id = ?',
+          [targetPath, finalHash, JSON.stringify(meta), doc.id]
+        );
+      }
+
+      await recordAudit({
+        docId: doc.id,
+        action: 'SIGN',
+        details: {
+          event: 'workflow_signature_embedded',
+          deliveryId: delivery.id,
+          newFileHash: finalHash,
+          method: 'pdf_coordinate_based',
+          preservedSealedOriginal: isFinalSealedDoc,
+          cryptographicallySigned: shouldCryptoSignOutput,
+          coordinates: {
+            page: signatureField.page,
+            x: signatureField.x,
+            y: signatureField.y,
+          },
+        },
+        req,
+      });
+
+      console.log('[workflowSign] Coordinate signature embedded & sealed at:', targetPath);
+
+    } else if (meta.renderPieces) {
+      // ═══════════════════════════════════════════════════════════════════
+      // METHOD 2: Template signature placeholder replacement -> cryptographic sign as LAST step
+      // ═══════════════════════════════════════════════════════════════════
+      console.log('[workflowSign] Using template signature placeholder replacement', { isFinalSealedDoc });
+
+      const pieces = { ...meta.renderPieces };
+      const updatedPieces = injectSignatureIntoDocument(
+        pieces,
+        nameToEmbed,
+        photoToEmbed,
+        signedAt
+      );
+
+      let approverName = pieces.approverName || null;
+      let approverTs = pieces.approvedAt || doc.finalized_at || null;
+      let approverSigHtml = isFinalSealedDoc ? '' : (pieces.signatureHtml || '');
+
+      if (!approverName || (!isFinalSealedDoc && !approverSigHtml)) {
+        try {
+          const [sigRows] = await pool.query(
+            `SELECT ds.visual_signature_text, ds.signature_timestamp, u.full_name AS approver_name
+             FROM digital_signatures ds
+             JOIN users u ON u.id = ds.signer_id
+             WHERE ds.doc_id = ?
+             ORDER BY ds.id DESC LIMIT 1`,
+            [doc.id]
+          );
+          approverName = approverName || sigRows?.[0]?.approver_name || null;
+          approverTs = approverTs || sigRows?.[0]?.signature_timestamp || null;
+          if (!approverName) {
+            const [srRows] = await pool.query(
+              `SELECT sr.approved_at, u.full_name AS approver_name
+               FROM signature_requests sr
+               JOIN users u ON u.id = sr.approver_id
+               WHERE sr.doc_id = ? AND sr.status = 'approved'
+               ORDER BY sr.id DESC LIMIT 1`,
+              [doc.id]
+            );
+            if (srRows.length > 0) {
+              approverName = srRows[0].approver_name;
+              approverTs = srRows[0].approved_at;
+            }
+          }
+          if (!isFinalSealedDoc && !approverSigHtml && approverName) {
+            const timeStr = approverTs ? new Date(approverTs).toISOString() : new Date().toISOString();
+            approverSigHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Cryptographically Certified &amp; Approved by ${approverName} on ${timeStr}</em></p>`;
+          }
+        } catch (sigErr) {
+          console.warn('[workflowSign] signature lookup warning:', sigErr.message);
+        }
+      }
+
+      let tamperProofFooterHtml = updatedPieces.tamperProofFooterHtml || '';
+      if (doc.verification_code) {
+        tamperProofFooterHtml = await buildApprovalFooterWithQrHtml({
+          approverName: approverName || 'Authorized Approver',
+          verificationCode: doc.verification_code,
+          verifyBaseUrl: CLIENT_URL,
+          certificateSerial: meta?.cryptoSignature?.serialNumber || pieces?.certificateSerial || null,
+          signedAt: approverTs || doc.finalized_at || doc.signed_at || null,
+        });
+      }
+
+      const fullHtml = assembleDocumentHtml({
+        headerHtml:                 updatedPieces.headerHtml  || '',
+        bodyHtml:                   updatedPieces.bodyHtml    || '',
+        footerHtml:                 updatedPieces.footerHtml  || '',
+        generatedDateHtml:          updatedPieces.generatedDateHtml || '',
+        tamperProofFooterHtml,
+        deliveryVerificationQrHtml: doc.verification_code ? '' : (updatedPieces.deliveryVerificationQrHtml || ''),
+        watermarkText:              resolveWatermarkForStatus(doc.status || 'delivered', updatedPieces.watermarkText),
+        signatureHtml:              approverSigHtml,
+        pageOrientation:            updatedPieces.pageOrientation || 'portrait',
+      });
+
+      const rawPdfBuffer = await htmlToPdfBuffer(fullHtml);
+      let finalHash;
+      if (shouldCryptoSignOutput) {
+        // Signing MUST be the very last step after all HTML/watermark/QR/signature-field content is built
+        const signedRes = await signAndVerifyDeliveredPdf({
+          doc,
+          pdfBuffer: rawPdfBuffer,
+          targetPath,
+          renderedHtmlFooter: true,
+        });
+        finalHash = signedRes.fileHash;
+      } else {
+        fs.writeFileSync(targetPath, rawPdfBuffer);
+        finalHash = sha256(rawPdfBuffer);
+      }
+      embeddedRecipientPdf = true;
+
+      meta.renderPieces = updatedPieces;
+      meta.signatureEmbedded = true;
+      meta.userSigned = {
+        name: nameToEmbed,
+        photo: photoToEmbed,
+        signedAt,
+        ...(isFinalSealedDoc
+          ? { preservedSealedPdf: true, signedPdfPath: targetPath, recipientSignedFileHash: finalHash }
+          : { recipientSignedFileHash: finalHash }),
+      };
+
+      if (isFinalSealedDoc) {
+        await pool.query(
+          'UPDATE generated_docs SET metadata = ? WHERE id = ?',
+          [JSON.stringify(meta), doc.id]
+        );
+      } else {
+        await pool.query(
+          'UPDATE generated_docs SET file_path = ?, file_hash = ?, metadata = ? WHERE id = ?',
+          [targetPath, finalHash, JSON.stringify(meta), doc.id]
+        );
+      }
+
+      await recordAudit({
+        userId: doc.generated_by,
+        docId: doc.id,
+        action: 'RECIPIENT_SIGN',
+        details: {
+          event: 'workflow_signature_embedded',
+          deliveryId: delivery.id,
+          recipientEmail: delivery.recipient_email,
+          recipientName: delivery.recipient_name,
+          newFileHash: finalHash,
+          preservedSealedOriginal: isFinalSealedDoc,
+          cryptographicallySigned: shouldCryptoSignOutput,
+          method: 'document_signature_field_replacement',
+        },
+        req,
+      });
+
+      console.log('[workflowSign] Signature embedded & cryptographically signed at:', targetPath);
+    } else {
+      console.log('[workflowSign] No coordinate signatureField or renderPieces in metadata; preserving existing cryptographically signed PDF for doc', doc.id);
+    }
+
+    if (!embeddedRecipientPdf) {
+      meta.userSigned = {
+        name: nameToEmbed,
+        photo: photoToEmbed,
+        signedAt,
+        ...(isFinalSealedDoc ? { preservedSealedPdf: true } : {}),
       };
       await pool.query(
         'UPDATE generated_docs SET metadata = ? WHERE id = ?',
         [JSON.stringify(meta), doc.id]
-      ).catch(() => {});
-      console.log('[workflowSign] Preserved cryptographically finalized PDF on disk while recording recipient workflow signature for doc', doc.id);
-    } else {
-    if (!fs.existsSync(STORAGE_ROOT)) {
-      fs.mkdirSync(STORAGE_ROOT, { recursive: true });
-    }
-    const defaultFilename = doc.file_path ? path.basename(doc.file_path) : `doc_${doc.id}_${doc.doc_uuid || Date.now()}.pdf`;
-    const targetPath = path.join(STORAGE_ROOT, defaultFilename);
-
-    let resolvedPath = await resolveDocFilePath(doc);
-    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
-      resolvedPath = targetPath;
-    }
-
-    try {
-      if (hasCoordinates && !signatureField.inFooter && fs.existsSync(resolvedPath)) {
-        // ═══════════════════════════════════════════════════════════════════
-        // METHOD 1: Direct PDF coordinate-based embedding (EXACT POSITION)
-        // ═══════════════════════════════════════════════════════════════════
-        console.log('[workflowSign] Using PDF coordinate-based embedding at exact position:', {
-          page: signatureField.page,
-          x: signatureField.x,
-          y: signatureField.y,
-          width: signatureField.width,
-          height: signatureField.height
-        });
-        
-        const originalBuffer = fs.readFileSync(resolvedPath);
-        const signedBuffer = await embedSignatureIntoPdf(
-          originalBuffer,
-          signatureField,
-          nameToEmbed,
-          photoToEmbed
-        );
-        
-        fs.writeFileSync(targetPath, signedBuffer);
-        
-        const newHash = sha256(signedBuffer);
-        meta.signatureEmbedded = true;
-        meta.userSigned = {
-          name: nameToEmbed,
-          photo: photoToEmbed,
-          signedAt,
-        };
-        
-        await pool.query(
-          'UPDATE generated_docs SET file_path = ?, file_hash = ?, metadata = ? WHERE id = ?',
-          [targetPath, newHash, JSON.stringify(meta), doc.id]
-        );
-        
-        await recordAudit({
-          docId: doc.id,
-          action: 'SIGN',
-          details: {
-            event: 'workflow_signature_embedded',
-            deliveryId: delivery.id,
-            newFileHash: newHash,
-            method: 'pdf_coordinate_based',
-            coordinates: { 
-              page: signatureField.page, 
-              x: signatureField.x, 
-              y: signatureField.y 
-            }
-          },
-          req,
-        });
-        
-        console.log('[workflowSign] Signature successfully embedded at exact coordinates!');
-        
-      } else {
-        // ═══════════════════════════════════════════════════════════════════
-        // METHOD 2: Template document placeholder replacement (Body or Footer)
-        // ═══════════════════════════════════════════════════════════════════
-        console.log('[workflowSign] Using template signature placeholder replacement');
-        
-        let pieces = meta.renderPieces ? { ...meta.renderPieces } : null;
-
-        if (!pieces) {
-          console.error('[workflowSign] ERROR: No renderPieces in metadata!');
-          throw new Error('Document metadata missing renderPieces - cannot embed signature');
-        }
-
-        // Use injectSignatureIntoDocument to replace placeholder in bodyHtml OR footerHtml
-        const updatedPieces = injectSignatureIntoDocument(
-          pieces,
-          nameToEmbed,
-          photoToEmbed,
-          signedAt
-        );
-
-        let approverSigHtml = pieces.signatureHtml || '';
-        if (!approverSigHtml) {
-          try {
-            const [sigRows] = await pool.query(
-              `SELECT ds.visual_signature_text, ds.signature_timestamp, u.full_name AS approver_name
-               FROM digital_signatures ds
-               JOIN users u ON u.id = ds.signer_id
-               WHERE ds.doc_id = ?
-               ORDER BY ds.id DESC LIMIT 1`,
-              [doc.id]
-            );
-            let approverName = sigRows?.[0]?.approver_name;
-            let ts = sigRows?.[0]?.signature_timestamp;
-            if (!approverName) {
-              const [srRows] = await pool.query(
-                `SELECT sr.approved_at, u.full_name AS approver_name
-                 FROM signature_requests sr
-                 JOIN users u ON u.id = sr.approver_id
-                 WHERE sr.doc_id = ? AND sr.status = 'approved'
-                 ORDER BY sr.id DESC LIMIT 1`,
-                [doc.id]
-              );
-              if (srRows.length > 0) {
-                approverName = srRows[0].approver_name;
-                ts = srRows[0].approved_at;
-              }
-            }
-            if (approverName) {
-              const timeStr = ts ? new Date(ts).toISOString() : new Date().toISOString();
-              approverSigHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Cryptographically Certified &amp; Approved by ${approverName} on ${timeStr}</em></p>`;
-            }
-          } catch (sigErr) {
-            console.warn('[workflowSign] signature lookup warning:', sigErr.message);
-          }
-        }
-
-        const fullHtml = assembleDocumentHtml({
-          headerHtml:               updatedPieces.headerHtml  || '',
-          bodyHtml:                 updatedPieces.bodyHtml    || '',
-          footerHtml:               updatedPieces.footerHtml  || '',
-          tamperProofFooterHtml:    updatedPieces.tamperProofFooterHtml    || '',
-          deliveryVerificationQrHtml: updatedPieces.deliveryVerificationQrHtml || '',
-          watermarkText: resolveWatermarkForStatus('delivered', updatedPieces.watermarkText),
-          signatureHtml:            approverSigHtml,
-          pageOrientation:          updatedPieces.pageOrientation || 'portrait',
-        });
-
-        const newBuffer = await htmlToPdfBuffer(fullHtml);
-        fs.writeFileSync(targetPath, newBuffer);
-
-        const newHash = sha256(newBuffer);
-        meta.renderPieces = updatedPieces;
-        meta.signatureEmbedded = true;
-        meta.userSigned = {
-          name: nameToEmbed,
-          photo: photoToEmbed,
-          signedAt,
-        };
-        
-        await pool.query(
-          'UPDATE generated_docs SET file_path = ?, file_hash = ?, metadata = ? WHERE id = ?',
-          [targetPath, newHash, JSON.stringify(meta), doc.id]
-        );
-
-        await recordAudit({
-          userId: doc.generated_by,
-          docId: doc.id,
-          action: 'RECIPIENT_SIGN',
-          details: {
-            event: 'workflow_signature_embedded',
-            deliveryId: delivery.id,
-            recipientEmail: delivery.recipient_email,
-            recipientName: delivery.recipient_name,
-            newFileHash: newHash,
-            method: 'document_signature_field_replacement',
-          },
-          req,
-        });
-        
-        console.log('[workflowSign] Signature successfully embedded into document at:', targetPath);
-      }
-    } catch (embedErr) {
-      console.error('[secureDelivery] workflowSign PDF embedding error (non-fatal):', embedErr);
-      console.error('[secureDelivery] Full error stack:', embedErr.stack);
-    }
+      );
     }
 
     console.log('[workflowSign] Signature complete. Document ready for download.');
@@ -2671,11 +2905,24 @@ async function workflowRespond(req, res) {
     const shouldSendEmail = !workflowConfig?.enabled || workflowConfig?.sendResponseToGenerator !== false;
 
     if (shouldSendEmail) {
-      await sendWorkflowNotificationToGenerator({
-        delivery,
+      const [[freshDeliveryForRespond]] = await pool.query(
+        'SELECT * FROM document_deliveries WHERE id = ?',
+        [delivery.id]
+      ).catch(() => [[delivery]]);
+      const currentDeliv = freshDeliveryForRespond || delivery;
+      let parsedSigForRespond = null;
+      if (currentDeliv.workflow_signature_data) {
+        try {
+          parsedSigForRespond = typeof currentDeliv.workflow_signature_data === 'string'
+            ? JSON.parse(currentDeliv.workflow_signature_data)
+            : currentDeliv.workflow_signature_data;
+        } catch { /* ignore */ }
+      }
+      await _sendWorkflowCompleteNotification({
+        delivery: currentDeliv,
         doc,
-        triggerStep: 'response',
-        responseText,
+        triggerStep: 'respond',
+        signatureData: parsedSigForRespond,
         req,
       });
     } else {
@@ -3023,5 +3270,6 @@ module.exports = {
   getWorkflowTrackingPreview,
   workflowTrackingAutoLogin,
   resolveDocFilePath,
+  signAndVerifyDeliveredPdf,
 };
 
