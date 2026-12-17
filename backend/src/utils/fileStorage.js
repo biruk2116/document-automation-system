@@ -17,7 +17,13 @@ function sanitizeForFilename(value) {
 
 /** FR-018: the human-readable name shown to the user on download — [TemplateName]_[RecordID]_[Date].pdf */
 function buildFileName(templateName, recordId, date = new Date()) {
-  const dateStr = date.toISOString().slice(0, 10);
+  const d = date instanceof Date ? date : new Date(date);
+  const dateStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Addis_Ababa',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
   return `${sanitizeForFilename(templateName)}_${sanitizeForFilename(recordId)}_${dateStr}.pdf`;
 }
 
