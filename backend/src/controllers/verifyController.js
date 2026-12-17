@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { pool } = require('../config/db');
 const { sha256, isValidVerificationCodeFormat } = require('../utils/documentIntegrity');
 const { recordAudit } = require('../utils/auditLog');
-const { verifyPdfSignature } = require('../utils/pdfCryptoSigner');
+const { verifyPdfSignature, verifyPdfFileOrBuffer } = require('../utils/pdfCryptoSigner');
 const { getPublicRootCaInfo, generateSignedDasCrl } = require('../utils/approverCertificateService');
 const {
   timingSafeHexEqual,
@@ -31,7 +31,7 @@ async function publicVerifyByCode(req, res) {
       verified: false,
       outcome: 'DOCUMENT_NOT_FOUND',
       outcomeLabel: 'DOCUMENT NOT FOUND',
-      message: 'Invalid verification code format. Expected format: DAS-YYYY-XXXXXXXX.',
+      message: 'Invalid Document ID / Verification Code format.',
     });
   }
 
@@ -69,7 +69,7 @@ async function publicVerifyByCode(req, res) {
          LIMIT 1
        ) ds ON true
        LEFT JOIN users u ON u.id = ds.signer_id
-       WHERE gd.verification_code = $1
+       WHERE (gd.verification_code = $1 OR gd.doc_uuid = $1)
        LIMIT 1`,
       [rawCode]
     );
@@ -524,14 +524,14 @@ async function verifyDocument(req, res) {
           const result = await parser.getText();
           parsedText = result?.text || '';
         }
-        const vcMatch = parsedText.match(/(?:Verification Code|Verify Code)\s*:\s*(DAS-\d{4}-[A-Z0-9]{6,12})/i);
+        const vcMatch = parsedText.match(/(?:Document ID \/ Verification Code|Verification Code|Verify Code)\s*:\s*((?:DAS-\d{4}|DOC-\d{8})-[A-Z0-9]{4,12})/i);
         if (vcMatch) extractedVerificationCode = vcMatch[1].toUpperCase();
 
         if (!targetIdentifier) {
           if (extractedVerificationCode) {
             targetIdentifier = extractedVerificationCode;
           } else {
-            const docMatch = parsedText.match(/ID:\s*(DOC-\d{8}-[A-Z0-9]{5})/i);
+            const docMatch = parsedText.match(/(?:ID|Document ID)\s*:\s*(DOC-\d{8}-[A-Z0-9]{4,12})/i);
             if (docMatch) targetIdentifier = docMatch[1].toUpperCase();
           }
         }
@@ -681,6 +681,11 @@ async function verifyDocument(req, res) {
 
     // 5. Evaluate document status, hash, HMAC, and cryptographic verification conditions (fail-closed)
     const expectedHash = dbRow.final_file_hash || dbRow.file_hash;
+    let rowMeta = {};
+    try {
+      rowMeta = typeof dbRow.metadata === 'string' ? JSON.parse(dbRow.metadata) : (dbRow.metadata || {});
+    } catch { /* ignore */ }
+    const recipientSignedHash = rowMeta?.userSigned?.recipientSignedFileHash || null;
     const isLegacy = isLegacySignedRecord(dbRow);
     const hasUploadedBytes = Boolean(uploadedFile && uploadedFile.buffer);
     const hasDiskArtifact = Boolean(storedPdfPath);
@@ -689,7 +694,14 @@ async function verifyDocument(req, res) {
     let hashMatches = false;
     if (hasUploadedBytes) {
       hashToCompare = uploadedHash;
-      hashMatches = timingSafeHexEqual(hashToCompare, expectedHash);
+      const matchesApproverSeal = timingSafeHexEqual(hashToCompare, expectedHash);
+      const matchesRecipientSignedSeal = Boolean(
+        recipientSignedHash &&
+        timingSafeHexEqual(hashToCompare, recipientSignedHash) &&
+        cryptoVerification?.verified &&
+        cryptoVerification?.signer?.issuedByDasRootCa
+      );
+      hashMatches = matchesApproverSeal || matchesRecipientSignedSeal;
     } else if (hasDiskArtifact) {
       hashToCompare = sha256(fs.readFileSync(storedPdfPath));
       hashMatches = timingSafeHexEqual(hashToCompare, expectedHash);
@@ -900,8 +912,55 @@ async function getPublicCrl(req, res) {
   }
 }
 
+/**
+ * POST /api/public/verify-pdf   PUBLIC (rate-limited, multipart field: "file").
+ * Directly verifies any uploaded PDF file's embedded CMS/PKCS#7 digital signature,
+ * ByteRange integrity, SHA-256 digest, certificate expiration, and chain against
+ * DAS Root CA (backend/storage/das-root-ca.crt).
+ */
+async function verifyUploadedPdfEndpoint(req, res) {
+  if (!req.file || !req.file.buffer) {
+    return res.status(400).json({
+      success: false,
+      verified: false,
+      message: 'A PDF file (multipart form field "file") is required.',
+    });
+  }
+  try {
+    const result = await verifyPdfFileOrBuffer(req.file.buffer);
+    return res.status(200).json({
+      success: true,
+      verified: result.verified,
+      status: result.status,
+      message: result.message,
+      data: {
+        hasDigitalSignature: result.hasDigitalSignature,
+        integrityOk: result.integrityOk,
+        chainOk: result.chainOk,
+        chainOkAgainstRootCaFile: result.chainOkAgainstRootCaFile,
+        certificateNotExpired: result.certificateNotExpired,
+        subject: result.subject,
+        issuer: result.issuer,
+        serialNumber: result.serialNumber,
+        hashAlgorithm: result.hashAlgorithm,
+        signatureAlgorithm: result.signatureAlgorithm,
+        signaturesCount: result.signaturesCount,
+        rootCaFilePath: result.rootCaFilePath,
+      },
+    });
+  } catch (err) {
+    console.error('[verify] verifyUploadedPdfEndpoint error:', err);
+    return res.status(500).json({
+      success: false,
+      verified: false,
+      message: err.message || 'PDF signature verification failed.',
+    });
+  }
+}
+
 module.exports = {
   verifyDocument,
+  verifyUploadedPdfEndpoint,
   publicVerifyByCode,
   getPublicCaCertificate,
   getPublicCrl,
