@@ -655,8 +655,8 @@ function injectSignatureIntoHtml(html, name, photoDataUrl, signedAt, fallbackApp
   let replaced = false;
 
   const dateStr = signedAt
-    ? new Date(signedAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-    : new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+    ? new Date(signedAt).toLocaleDateString('en-GB', { timeZone: 'Africa/Addis_Ababa', day: '2-digit', month: 'short', year: 'numeric' })
+    : new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Addis_Ababa', day: '2-digit', month: 'short', year: 'numeric' });
 
   const effectivePhotoUrl = photoDataUrl || (name ? generateSignatureSvg(name) : null);
   const sigImgHtml = effectivePhotoUrl
@@ -742,10 +742,12 @@ function injectSignatureIntoHtml(html, name, photoDataUrl, signedAt, fallbackApp
     replaced = true;
   }
 
-  // 2. Also handle if the HTML table contains [ SIGNATURE FIELD ] without HTML comments
-  while (updated.includes('[ SIGNATURE FIELD ]') || updated.includes('[SIGNATURE FIELD]')) {
-    const sigIdx = Math.max(updated.indexOf('[ SIGNATURE FIELD ]'), updated.indexOf('[SIGNATURE FIELD]'));
-    if (sigIdx === -1) break;
+  // 2. Also handle if the HTML table contains [ SIGNATURE FIELD ] (even with &nbsp;/whitespace/case variations) without HTML comments
+  const plainSigPlaceholderRegex = /\[\s*(?:&nbsp;|\s)*SIGNATURE(?:&nbsp;|\s)+FIELD(?:&nbsp;|\s)*\]/i;
+  while (plainSigPlaceholderRegex.test(updated)) {
+    const match = plainSigPlaceholderRegex.exec(updated);
+    if (!match) break;
+    const sigIdx = match.index;
     const tableStart = updated.lastIndexOf('<table', sigIdx);
     const tableEnd = updated.indexOf('</table>', sigIdx);
     const blockToInsert = replaced ? '' : signedBlock;
@@ -759,7 +761,7 @@ function injectSignatureIntoHtml(html, name, photoDataUrl, signedAt, fallbackApp
       }
       replaced = true;
     } else {
-      updated = updated.replace(/\[\s*SIGNATURE FIELD\s*\]/i, replaced ? '' : sigImgHtml);
+      updated = updated.replace(plainSigPlaceholderRegex, replaced ? '' : (name || photoDataUrl ? signedBlock : sigImgHtml));
       replaced = true;
     }
   }
@@ -810,9 +812,10 @@ function injectSignatureIntoDocument(pieces, name, photoDataUrl, signedAt) {
   }
 
   let replaced = false;
+  const hasSigPlaceholder = (str) => Boolean(str && /SIGNATURE_FIELD|\[\s*(?:&nbsp;|\s)*SIGNATURE(?:&nbsp;|\s)+FIELD(?:&nbsp;|\s)*\]/i.test(str));
 
   // Check footerHtml first (primary standard location)
-  if (newPieces.footerHtml && (newPieces.footerHtml.includes('SIGNATURE_FIELD') || newPieces.footerHtml.includes('SIGNATURE FIELD'))) {
+  if (hasSigPlaceholder(newPieces.footerHtml)) {
     const resFooter = injectSignatureIntoHtml(newPieces.footerHtml, name, photoDataUrl, signedAt, false);
     if (resFooter.replaced) {
       newPieces.footerHtml = resFooter.html;
@@ -821,7 +824,7 @@ function injectSignatureIntoDocument(pieces, name, photoDataUrl, signedAt) {
   }
 
   // Check bodyHtml only if NOT already replaced in footerHtml (keep it in exactly ONE place)
-  if (!replaced && newPieces.bodyHtml && (newPieces.bodyHtml.includes('SIGNATURE_FIELD') || newPieces.bodyHtml.includes('SIGNATURE FIELD'))) {
+  if (!replaced && hasSigPlaceholder(newPieces.bodyHtml)) {
     const resBody = injectSignatureIntoHtml(newPieces.bodyHtml, name, photoDataUrl, signedAt, false);
     if (resBody.replaced) {
       newPieces.bodyHtml = resBody.html;
@@ -831,7 +834,7 @@ function injectSignatureIntoDocument(pieces, name, photoDataUrl, signedAt) {
     // If already placed in footerHtml, clean any leftover placeholder from bodyHtml so it never duplicates
     newPieces.bodyHtml = newPieces.bodyHtml
       .replace(/<!-- \[\[SIGNATURE_FIELD[\s\S]*?<!-- \[\[\/SIGNATURE_FIELD[^\]]*\]\] -->/gi, '')
-      .replace(/\[\s*SIGNATURE FIELD\s*\]/gi, '');
+      .replace(/\[\s*(?:&nbsp;|\s)*SIGNATURE(?:&nbsp;|\s)+FIELD(?:&nbsp;|\s)*\]/gi, '');
   }
 
   // Fallback: ONLY append to footerHtml if NO placeholder was present anywhere in the document
