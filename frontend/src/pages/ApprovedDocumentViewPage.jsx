@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { api, getAuthToken } from '../services/api';
+import { resolveDirectDocUrl } from '../services/templateService';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 
 const API_BASE = import.meta.env?.VITE_API_URL || '/api';
 
@@ -119,17 +121,51 @@ export default function ApprovedDocumentViewPage() {
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-            {docMeta?.template_name || 'Approved Document'}
-          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              {docMeta?.template_name || 'Approved Document'}
+            </h2>
+            {(docMeta?.verification_code || docMeta?.signed_at || ['final', 'signed', 'delivered'].includes(docMeta?.status)) && (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 10px',
+                  borderRadius: 999,
+                  fontSize: '0.75rem',
+                  fontWeight: 600,
+                  background: '#F0FDF4',
+                  color: '#15803D',
+                  border: '1px solid #BBF7D0',
+                }}
+              >
+                Digitally Signed
+              </span>
+            )}
+          </div>
           <p style={{ margin: '4px 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
             Document ID: <strong>{docMeta?.doc_uuid || '—'}</strong>
-            {docMeta?.verification_code ? ` · Verification Code: ${docMeta.verification_code}` : ''}
+            {docMeta?.verification_code && docMeta.verification_code !== docMeta.doc_uuid ? ` · Verification Code: ${docMeta.verification_code}` : ''}
+            {docMeta?.signed_at ? ` · Signed: ${formatEthiopianDateTime(docMeta.signed_at)}` : ''}
           </p>
         </div>
-        <button type="button" className="btn-secondary" onClick={() => navigate('/my-requests')}>
-          Back to My Requests
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {docMeta?.directPdfUrl && (
+            <a
+              href={resolveDirectDocUrl(docMeta.directPdfUrl)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-doc-view"
+              style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+            >
+              Open document
+            </a>
+          )}
+          <button type="button" className="btn-secondary" onClick={() => navigate('/my-requests')}>
+            Back
+          </button>
+        </div>
       </div>
 
       {pdfBlobUrl && (
@@ -144,7 +180,7 @@ export default function ApprovedDocumentViewPage() {
         >
           <iframe
             title="Approved Document Viewer"
-            src={`${pdfBlobUrl}#toolbar=0&navpanes=0`}
+            src={pdfBlobUrl}
             style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
           />
         </div>
