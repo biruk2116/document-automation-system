@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { requireAuth, requireRole } = require('../middleware/auth');
+const { requireAuth, requireDocStreamAuth, requireRole } = require('../middleware/auth');
 const { ROLES } = require('../utils/roles');
 const {
   previewDocument,
@@ -8,6 +8,8 @@ const {
   generateBulkDocuments,
   validateBulkGeneration,
   getBulkStatus,
+  getDocumentViewLink,
+  viewDocument,
   downloadDocument,
   deleteDocument,
   resubmitDocument,
@@ -32,7 +34,9 @@ router.post('/generate/bulk', requireAuth, canGenerate, generateBulkDocuments);
 router.get('/bulk-status/:jobId', requireAuth, canGenerate, getBulkStatus);
 router.get('/approved-view/:token', requireAuth, getApprovedDocMetaByToken);
 router.get('/approved-view/:token/pdf', requireAuth, streamApprovedDocPdfByToken);
-router.get('/:id/download', requireAuth, downloadDocument); // role checked inside controller (all roles except approver)
+router.get('/:id/view-link', requireAuth, getDocumentViewLink);
+router.get('/:id/view/:filename?', requireDocStreamAuth, viewDocument);
+router.get('/:id/download/:filename?', requireDocStreamAuth, downloadDocument); // role checked inside controller
 // Ownership/admin check happens inside the controller (owner-or-admin), same pattern
 // as downloadDocument's role check above — canGenerate here is just "must be a role
 // that's allowed to have generated documents in the first place".
