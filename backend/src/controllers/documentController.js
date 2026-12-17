@@ -22,6 +22,7 @@ const { sendMail, templates } = require('../utils/emailService');
 const { runInitiateSignature } = require('./signatureController');
 const { validateRecipientEmail } = require('../utils/recipientValidation');
 const { buildDownloadToken, buildDownloadUrl, TOKEN_EXPIRY_DAYS } = require('./deliveryController');
+const { signDocViewToken } = require('../utils/jwt');
 require('dotenv').config();
 
 const VERIFY_BASE_URL = process.env.CLIENT_URL || 'http://localhost:5173';
@@ -851,6 +852,252 @@ async function getBulkStatus(req, res) {
 }
 
 /** GET /api/documents/:id/download — role-gated file download (all roles except approver). */
+async function authorizeDocAccess(doc, user, { allowRecipient = false } = {}) {
+  const role = user?.role;
+  const isAdmin = role === 'super_admin' || role === 'system_admin';
+  const isOwner = Number(doc.generated_by) === Number(user?.id);
+  if (isAdmin || isOwner) return true;
+
+  if (role === 'generator') {
+    const [reqRows] = await pool.query(
+      'SELECT 1 FROM document_requests WHERE generated_doc_id = ? AND assigned_to = ? AND deleted_at IS NULL LIMIT 1',
+      [doc.id, user.id]
+    );
+    if (reqRows.length > 0) return true;
+  } else if (role === 'approver') {
+    const [sigRows] = await pool.query(
+      'SELECT 1 FROM signature_requests WHERE doc_id = ? AND approver_id = ? LIMIT 1',
+      [doc.id, user.id]
+    );
+    if (sigRows.length > 0) return true;
+  }
+
+  if (allowRecipient && ['final', 'signed', 'delivered'].includes(doc.status)) {
+    if (doc.recipient_id && Number(doc.recipient_id) === Number(user?.id)) return true;
+    const [reqRows] = await pool.query(
+      'SELECT 1 FROM document_requests WHERE generated_doc_id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1',
+      [doc.id, user?.id]
+    );
+    if (reqRows.length > 0) return true;
+  }
+
+  return false;
+}
+
+async function resolveDownloadFilename(doc) {
+  const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
+  let downloadFileName = meta.fileName;
+  if (!downloadFileName || downloadFileName === 'document.pdf') {
+    try {
+      const [tplRows] = await pool.query('SELECT name FROM templates WHERE id = ?', [doc.template_id]);
+      const tplName = tplRows?.[0]?.name || 'Document';
+      const dateObj = doc.generated_at ? new Date(doc.generated_at) : new Date();
+      downloadFileName = buildFileName(tplName, doc.record_identifier || doc.doc_uuid || String(doc.id), dateObj);
+    } catch {
+      downloadFileName = `document-${doc.doc_uuid || doc.id}.pdf`;
+    }
+  }
+  return String(downloadFileName || 'document.pdf')
+    .trim()
+    .replace(/["\\\r\n/]/g, '_') || 'document.pdf';
+}
+
+function assertSignedPdfIntegrityForServing(doc, resolvedPath) {
+  const requiresSignature = Boolean(
+    doc.verification_code ||
+    doc.is_locked ||
+    ['final', 'signed', 'delivered'].includes(doc.status)
+  );
+  if (!requiresSignature) return { ok: true };
+  try {
+    const buf = fs.readFileSync(resolvedPath);
+    if (!buf.includes('/Type /Sig') && !buf.includes('/Type/Sig')) {
+      return { ok: false, message: 'Signed PDF signature dictionary is missing. Refusing to serve unsigned document.' };
+    }
+    if (!buf.includes('/ByteRange') || !buf.includes('/Contents')) {
+      return { ok: false, message: 'Cryptographic ByteRange or PKCS#7 Contents payload missing from finalized PDF.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: `Unable to read finalized PDF from storage: ${err.message}` };
+  }
+}
+
+function streamPdfFileWithRange(req, res, filePath, { filename = 'document.pdf', inline = true } = {}) {
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  const safeName = String(filename || 'document.pdf').replace(/["\\\r\n]/g, '_').trim() || 'document.pdf';
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `${inline ? 'inline' : 'attachment'}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
+  );
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, no-store, no-transform');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+    if (!match) {
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+
+    let start = match[1] ? parseInt(match[1], 10) : NaN;
+    let end = match[2] ? parseInt(match[2], 10) : NaN;
+
+    if (Number.isNaN(start) && !Number.isNaN(end)) {
+      // Suffix byte range: bytes=-N
+      start = Math.max(0, total - end);
+      end = total - 1;
+    } else if (!Number.isNaN(start) && Number.isNaN(end)) {
+      end = total - 1;
+    }
+
+    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || end >= total || start > end) {
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.setHeader('Content-Length', chunkSize);
+    return fs.createReadStream(filePath, { start, end }).pipe(res);
+  }
+
+  res.status(200);
+  res.setHeader('Content-Length', total);
+  return fs.createReadStream(filePath).pipe(res);
+}
+
+async function resolveAndValidateDocFile(doc, { allowRegenDraft = false } = {}) {
+  const { resolveDocFilePath } = require('./secureDeliveryController');
+  let resolvedPath = await resolveDocFilePath(doc);
+
+  if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+    if (!allowRegenDraft || doc.status === 'final' || doc.is_locked || doc.verification_code) {
+      return {
+        ok: false,
+        status: 410,
+        body: {
+          success: false,
+          message: 'Finalized document file is missing from secure storage and cannot be regenerated without invalidating its cryptographic seal.',
+          details: { docId: doc.doc_uuid },
+        },
+      };
+    }
+    try {
+      const regenerated = await regenerateDocument(doc);
+      resolvedPath = regenerated.file_path;
+      await pool.query('UPDATE generated_docs SET file_path = ? WHERE id = ?', [resolvedPath, doc.id]);
+    } catch (regenErr) {
+      return {
+        ok: false,
+        status: 410,
+        body: {
+          success: false,
+          message: `File no longer exists. Regeneration failed: ${regenErr.message}. The template or data source may have been modified or deleted.`,
+          details: { docId: doc.doc_uuid, reason: regenErr.message },
+        },
+      };
+    }
+  }
+
+  const sigCheck = assertSignedPdfIntegrityForServing(doc, resolvedPath);
+  if (!sigCheck.ok) {
+    return {
+      ok: false,
+      status: 422,
+      body: { success: false, message: sigCheck.message, details: { docId: doc.doc_uuid } },
+    };
+  }
+
+  return { ok: true, resolvedPath };
+}
+
+/**
+ * GET /api/documents/:id/view-link   AUTHENTICATED.
+ * Returns a short-lived, document-scoped direct HTTP URL for opening the native PDF
+ * directly in Edge / Chrome via GET /api/documents/:id/view?token=...
+ */
+async function getDocumentViewLink(req, res) {
+  const { id } = req.params;
+  try {
+    const [rows] = await pool.query('SELECT * FROM generated_docs WHERE id = ?', [id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Document not found.' });
+    }
+    const doc = rows[0];
+    if (!(await authorizeDocAccess(doc, req.user, { allowRecipient: true }))) {
+      return res.status(403).json({ success: false, message: 'You are not authorized to access this document.' });
+    }
+    if (doc.deleted_at) {
+      return res.status(410).json({ success: false, message: 'This document has been deleted.' });
+    }
+
+    const fileRes = await resolveAndValidateDocFile(doc, { allowRegenDraft: true });
+    if (!fileRes.ok) {
+      return res.status(fileRes.status).json(fileRes.body);
+    }
+
+    const viewToken = signDocViewToken({ id: req.user.id, role: req.user.role, docId: doc.id });
+    const enc = encodeURIComponent(viewToken);
+    const downloadFileName = await resolveDownloadFilename(doc);
+    const encName = encodeURIComponent(downloadFileName);
+    return res.status(200).json({
+      success: true,
+      data: {
+        docId: doc.id,
+        docUuid: doc.doc_uuid,
+        fileName: downloadFileName,
+        viewUrl: `/api/documents/${doc.id}/view/${encName}?token=${enc}`,
+        downloadUrl: `/api/documents/${doc.id}/download/${encName}?token=${enc}`,
+      },
+    });
+  } catch (err) {
+    console.error('[documents] getDocumentViewLink error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to generate document view link.' });
+  }
+}
+
+/**
+ * GET /api/documents/:id/view (and /documents/:id/view)   AUTHENTICATED (Bearer or ?token=).
+ * Serves the exact signed PDF bytes inline (`Content-Disposition: inline`) with HTTP Range
+ * support and `Cache-Control: no-transform` so Edge's native PDF viewer displays the
+ * digital signature banner and "Signature properties" panel directly.
+ */
+async function viewDocument(req, res) {
+  const { id } = req.params;
+  try {
+    const [rows] = await pool.query('SELECT * FROM generated_docs WHERE id = ?', [id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Document not found.' });
+    }
+    const doc = rows[0];
+    if (!(await authorizeDocAccess(doc, req.user, { allowRecipient: true }))) {
+      return res.status(403).json({ success: false, message: 'You are not authorized to access this document.' });
+    }
+    if (doc.deleted_at) {
+      return res.status(410).json({ success: false, message: 'This document has been deleted. It can still be checked on the Verify Document page using its Doc ID.' });
+    }
+
+    const fileRes = await resolveAndValidateDocFile(doc, { allowRegenDraft: true });
+    if (!fileRes.ok) {
+      return res.status(fileRes.status).json(fileRes.body);
+    }
+
+    const downloadFileName = await resolveDownloadFilename(doc);
+    await recordAudit({ userId: req.user.id, docId: doc.id, action: 'VIEW', details: { via: 'direct_inline_view' }, req }).catch(() => {});
+    return streamPdfFileWithRange(req, res, fileRes.resolvedPath, { filename: downloadFileName, inline: true });
+  } catch (err) {
+    console.error('[documents] viewDocument error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to serve document.' });
+  }
+}
+
 async function downloadDocument(req, res) {
   const { id } = req.params;
   try {
@@ -860,91 +1107,24 @@ async function downloadDocument(req, res) {
     }
     const doc = rows[0];
 
-    // Enforce RBAC + ownership/assignment access control on direct PDF download/view
-    const role = req.user?.role;
-    const isAdmin = role === 'super_admin' || role === 'system_admin';
-    const isOwner = Number(doc.generated_by) === Number(req.user?.id);
-    if (!isAdmin && !isOwner) {
-      let authorized = false;
-      if (role === 'generator') {
-        const [reqRows] = await pool.query(
-          'SELECT 1 FROM document_requests WHERE generated_doc_id = ? AND assigned_to = ? AND deleted_at IS NULL LIMIT 1',
-          [doc.id, req.user.id]
-        );
-        authorized = reqRows.length > 0;
-      } else if (role === 'approver') {
-        const [sigRows] = await pool.query(
-          'SELECT 1 FROM signature_requests WHERE doc_id = ? AND approver_id = ? LIMIT 1',
-          [doc.id, req.user.id]
-        );
-        authorized = sigRows.length > 0;
-      }
-      if (!authorized) {
-        return res.status(403).json({ success: false, message: 'You are not authorized to access this document.' });
-      }
+    if (!(await authorizeDocAccess(doc, req.user, { allowRecipient: false }))) {
+      return res.status(403).json({ success: false, message: 'You are not authorized to access this document.' });
     }
 
     if (doc.deleted_at) {
       return res.status(410).json({ success: false, message: 'This document has been deleted. It can still be checked on the Verify Document page using its Doc ID.' });
     }
 
-    // Resolve the file path — the stored value is an absolute path from when the
-    // document was generated. Try these paths in order:
-    // 1. Stored absolute path (fast path for same-machine access)
-    // 2. Filename in current STORAGE_ROOT (handles server moves/redeployments)
-    // Resiliently resolve the exact PDF file path via resolveDocFilePath
-    // This guarantees recipient download and generator receive/view are 100% identical.
-    const { resolveDocFilePath } = require('./secureDeliveryController');
-    let resolvedPath = await resolveDocFilePath(doc);
-
-    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
-      if (doc.status === 'final' || doc.is_locked || doc.verification_code) {
-        return res.status(410).json({
-          success: false,
-          message: 'Finalized document file is missing from secure storage and cannot be regenerated without invalidating its cryptographic seal.',
-          details: { docId: doc.doc_uuid },
-        });
-      }
-      console.log(`[documents] download: file not found for doc ${doc.id}, attempting on-demand regeneration...`);
-      try {
-        const regenerated = await regenerateDocument(doc);
-        resolvedPath = regenerated.file_path;
-        await pool.query('UPDATE generated_docs SET file_path = ? WHERE id = ?', [resolvedPath, doc.id]);
-        console.log(`[documents] download: successfully regenerated doc ${doc.id}`);
-      } catch (regenErr) {
-        console.error('[documents] download: regeneration failed:', regenErr);
-        console.error('[documents] download: full error stack:', regenErr.stack);
-        return res.status(410).json({ 
-          success: false, 
-          message: `File no longer exists. Regeneration failed: ${regenErr.message}. The template or data source may have been modified or deleted.`,
-          details: {
-            docId: doc.doc_uuid,
-            reason: regenErr.message,
-            suggestion: 'Try regenerating this document from My Documents page with the current template and data.'
-          }
-        });
-      }
+    const fileRes = await resolveAndValidateDocFile(doc, { allowRegenDraft: true });
+    if (!fileRes.ok) {
+      return res.status(fileRes.status).json(fileRes.body);
     }
 
-    const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
-    let downloadFileName = meta.fileName;
-    if (!downloadFileName || downloadFileName === 'document.pdf') {
-      try {
-        const [tplRows] = await pool.query('SELECT name FROM templates WHERE id = ?', [doc.template_id]);
-        const tplName = tplRows?.[0]?.name || 'Document';
-        const dateObj = doc.generated_at ? new Date(doc.generated_at) : new Date();
-        downloadFileName = buildFileName(tplName, doc.record_identifier || doc.doc_uuid || String(doc.id), dateObj);
-      } catch {
-        downloadFileName = `document-${doc.doc_uuid || doc.id}.pdf`;
-      }
-    }
+    const downloadFileName = await resolveDownloadFilename(doc);
     const isInline = req.query.disposition === 'inline';
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `${isInline ? 'inline' : 'attachment'}; filename="${downloadFileName}"`);
 
-    await recordAudit({ userId: req.user.id, docId: doc.id, action: 'DOWNLOAD', details: { via: 'direct' }, req });
-
-    fs.createReadStream(resolvedPath).pipe(res);
+    await recordAudit({ userId: req.user.id, docId: doc.id, action: isInline ? 'VIEW' : 'DOWNLOAD', details: { via: 'direct' }, req }).catch(() => {});
+    return streamPdfFileWithRange(req, res, fileRes.resolvedPath, { filename: downloadFileName, inline: isInline });
   } catch (err) {
     console.error('[documents] download error:', err);
     return res.status(500).json({ success: false, message: 'Failed to download document.' });
@@ -1548,7 +1728,7 @@ async function deleteDocument(req, res) {
       return res.status(410).json({ success: false, message: 'This document has already been deleted.' });
     }
 
-    const isOwner = doc.generated_by === req.user.id;
+    const isOwner = Number(doc.generated_by) === Number(req.user.id);
     const isAdmin = req.user.role === 'super_admin' || req.user.role === 'system_admin';
     
     // Check if current user is the assigned approver for this pending document
@@ -1558,12 +1738,22 @@ async function deleteDocument(req, res) {
         'SELECT approver_id FROM signature_requests WHERE doc_id = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
         [doc.id, 'pending']
       );
-      if (sigReq && sigReq.approver_id === req.user.id) {
+      if (sigReq && Number(sigReq.approver_id) === Number(req.user.id)) {
         isAssignedApprover = true;
       }
     }
+
+    // Also allow the assigned Generator of the linked request to delete the generated document
+    let isAssignedGenerator = false;
+    if (!isOwner && !isAdmin && req.user.role === 'generator') {
+      const [assignedRows] = await pool.query(
+        'SELECT 1 FROM document_requests WHERE generated_doc_id = ? AND assigned_to = ? AND deleted_at IS NULL LIMIT 1',
+        [doc.id, req.user.id]
+      );
+      isAssignedGenerator = assignedRows.length > 0;
+    }
     
-    if (!isOwner && !isAdmin && !isAssignedApprover) {
+    if (!isOwner && !isAdmin && !isAssignedApprover && !isAssignedGenerator) {
       return res.status(403).json({ success: false, message: 'You can only delete documents you generated or are assigned to review.' });
     }
     
@@ -1586,13 +1776,19 @@ async function deleteDocument(req, res) {
       );
     }
 
-    if (fs.existsSync(doc.file_path)) {
+    if (doc.file_path && fs.existsSync(doc.file_path)) {
       try {
         fs.unlinkSync(doc.file_path);
       } catch (unlinkErr) {
         console.error('[documents] delete: failed to remove file from disk:', unlinkErr.message);
       }
     }
+    try {
+      const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
+      if (meta?.userSigned?.signedPdfPath && fs.existsSync(meta.userSigned.signedPdfPath)) {
+        fs.unlinkSync(meta.userSigned.signedPdfPath);
+      }
+    } catch { /* ignore cleanup error */ }
 
     await pool.query('UPDATE generated_docs SET deleted_at = NOW() WHERE id = ?', [id]);
     await recordAudit({
@@ -2488,15 +2684,19 @@ async function getApprovedDocMetaByToken(req, res) {
       return res.status(resolved.status).json({ success: false, message: resolved.message });
     }
     const { doc } = resolved;
+    const viewToken = signDocViewToken({ id: req.user.id, role: req.user.role, docId: doc.id });
+    const downloadFileName = await resolveDownloadFilename(doc);
     return res.status(200).json({
       success: true,
       data: {
         doc_uuid: doc.doc_uuid,
         template_name: doc.template_name || 'Approved Document',
         template_category: doc.template_category || null,
+        fileName: downloadFileName,
         status: doc.status,
         verification_code: doc.verification_code || null,
         signed_at: doc.signed_at || doc.finalized_at || null,
+        directPdfUrl: `/api/documents/${doc.id}/view/${encodeURIComponent(downloadFileName)}?token=${encodeURIComponent(viewToken)}`,
       },
     });
   } catch (err) {
@@ -2523,9 +2723,10 @@ async function streamApprovedDocPdfByToken(req, res) {
       return res.status(410).json({ success: false, message: 'Approved document file is no longer available.' });
     }
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${doc.doc_uuid || 'approved-document'}.pdf"`);
-    res.setHeader('Cache-Control', 'no-store');
+    const sigCheck = assertSignedPdfIntegrityForServing(doc, diskPath);
+    if (!sigCheck.ok) {
+      return res.status(422).json({ success: false, message: sigCheck.message });
+    }
 
     await recordAudit({
       userId: req.user.id,
@@ -2535,7 +2736,11 @@ async function streamApprovedDocPdfByToken(req, res) {
       req,
     }).catch(() => {});
 
-    fs.createReadStream(diskPath).pipe(res);
+    const downloadFileName = await resolveDownloadFilename(doc);
+    return streamPdfFileWithRange(req, res, diskPath, {
+      filename: downloadFileName,
+      inline: true,
+    });
   } catch (err) {
     console.error('[documents] streamApprovedDocPdfByToken error:', err);
     return res.status(500).json({ success: false, message: 'Failed to load approved PDF.' });
@@ -2548,6 +2753,8 @@ module.exports = {
   generateBulkDocuments,
   validateBulkGeneration,
   getBulkStatus,
+  getDocumentViewLink,
+  viewDocument,
   downloadDocument,
   deleteDocument,
   resubmitDocument,
