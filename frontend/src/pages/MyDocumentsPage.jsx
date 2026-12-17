@@ -456,7 +456,7 @@ export default function MyDocumentsPage() {
               navigate('/admin/document-requests');
             }}
           >
-            Back to Assigned Documents
+            Back
           </button>
         </div>
       )}
