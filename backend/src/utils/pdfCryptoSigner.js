@@ -16,6 +16,8 @@ const { P12Signer } = require('@signpdf/signer-p12');
 const { pdflibAddPlaceholder } = require('@signpdf/placeholder-pdf-lib');
 const forge = require('node-forge');
 const {
+  DAS_ROOT_CA_FILE_PATH,
+  verifyCertAgainstRootCaFile,
   isCertificateRevoked,
   validateCertificateChain,
 } = require('./approverCertificateService');
@@ -163,7 +165,7 @@ async function drawModernVisibleSignatureCard({
   });
 
   const codePart = verificationCode ? ` | Verification Code: ${verificationCode}` : '';
-  const lineText = `Digitally approved by ${fitString(signerName, 40)}${codePart}`;
+  const lineText = `Digitally Signed by ${fitString(signerName, 40)}${codePart}`;
 
   targetPage.drawText(lineText, {
     x: cardX,
@@ -405,14 +407,18 @@ async function signPdfDocument({
     throw new Error('Signing credentials unavailable: missing approver certificate, PKCS#12 bundle, or passphrase.');
   }
 
-  // Verify RSA private key cryptographically matches the certificate public key before embedding placeholder
+  // Verify RSA private key cryptographically matches certificate public key AND full CA chain is bundled before signing
   try {
     const p12Asn1 = forge.asn1.fromDer(Buffer.from(approverCert.p12Buffer).toString('binary'));
     const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, approverCert.passphrase);
     const keyBag = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0];
-    const certBag = p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag]?.[0];
+    const certBags = p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag] || [];
+    const certBag = certBags[0];
     if (!keyBag?.key || !certBag?.cert) {
       throw new Error('PKCS#12 bundle is missing private key or certificate.');
+    }
+    if (certBags.length < 2) {
+      throw new Error(`PKCS#12 bundle must contain full chain (signer + Root CA), found ${certBags.length} certificate(s).`);
     }
     const probe = Buffer.from('das-keypair-match-check', 'utf8');
     const privPem = forge.pki.privateKeyToPem(keyBag.key);
@@ -429,7 +435,15 @@ async function signPdfDocument({
     throw new Error(`Signing credential validation failed: ${keyMatchErr.message}`);
   }
 
-  console.log(`[pdfCryptoSigner] Preparing signature placeholder for document (${buffer.length} bytes, %PDF- verified)...`);
+  console.log('[pdfCryptoSigner] Signing started:', {
+    signerName: customSignerName || approverCert.subjectDn,
+    subject: approverCert.subjectDn,
+    serialNumber: approverCert.serialNumber,
+    issuer: approverCert.issuerDn,
+    hashAlgorithm: 'SHA-256',
+    signatureAlgorithm: 'RSA-SHA256',
+    inputBytes: buffer.length,
+  });
 
   const pdfDoc = await PDFDocument.load(buffer, { updateMetadata: false });
   const prevMaxObjNum = pdfDoc.context.largestObjectNumber;
@@ -513,7 +527,7 @@ async function signPdfDocument({
     pdfDoc,
     pdfPage: targetPage,
     widgetRect: enableVisibleSignature ? [cardX, cardY, cardX + cardW, cardY + cardH] : [0, 0, 0, 0],
-    reason: reason || 'Formal Approval and Cryptographic Authentication',
+    reason: reason || 'Formal Document Approval and Cryptographic Authentication',
     contactInfo: contactInfo || approverCert.issuerDn || 'das@system.local',
     name: resolvedSignerName,
     location: location || 'Document Automation System (DAS)',
@@ -614,6 +628,23 @@ async function signPdfDocument({
     : null;
 
   console.log(`[pdfCryptoSigner] ✓ PDF signed successfully! Result: ${signedPdfBuffer.length} bytes, SHA-256: ${fileHash}`);
+
+  // Automatic post-signing cryptographic + Root CA file verification check
+  const selfVerify = await verifyPdfFileOrBuffer(signedPdfBuffer);
+  console.log('[pdfCryptoSigner] Post-signing verification result:', {
+    integrityOk: selfVerify.integrityOk,
+    chainOk: selfVerify.chainOk,
+    certificateNotExpired: selfVerify.certificateNotExpired,
+    subject: selfVerify.subject,
+    issuer: selfVerify.issuer,
+    serialNumber: selfVerify.serialNumber,
+    hashAlgorithm: selfVerify.hashAlgorithm,
+    rootCaFilePath: selfVerify.rootCaFilePath,
+    verified: selfVerify.verified,
+  });
+  if (!selfVerify.verified || !selfVerify.integrityOk || !selfVerify.chainOk || !selfVerify.certificateNotExpired) {
+    throw new Error(`Post-signing self-verification failed: ${selfVerify.message || selfVerify.status}`);
+  }
 
   return {
     signedPdfBuffer,
@@ -945,11 +976,36 @@ async function verifyPdfSignature(pdfBuffer) {
     const isLeafKeyUsageValid = !kuExt || Boolean(kuExt.digitalSignature || kuExt.nonRepudiation);
     const isKeySizeValid = publicKeySize >= 2048;
 
-    // Extract PDF signature dictionary metadata (/Reason, /Location, /T)
+    // Extract PDF signature dictionary metadata (/Reason, /Location, /T) supporting nested parentheses like (DAS)
     const sigDictWindow = pdfString.slice(Math.max(0, cIndex - 800), Math.min(pdfString.length, cIndex + hexContents.length + 800));
-    const reasonMatch = sigDictWindow.match(/\/Reason\s*\(([^)]*)\)/);
-    const locationMatch = sigDictWindow.match(/\/Location\s*\(([^)]*)\)/);
-    const fieldNameMatch = sigDictWindow.match(/\/T\s*\(([^)]*)\)/);
+    const extractPdfLiteral = (src, key) => {
+      const m = new RegExp(`\\/${key}\\s*\\(`).exec(src);
+      if (!m) return null;
+      let depth = 1;
+      let out = '';
+      for (let idx = m.index + m[0].length; idx < src.length; idx++) {
+        const ch = src[idx];
+        if (ch === '\\' && idx + 1 < src.length) {
+          out += src[idx + 1];
+          idx++;
+          continue;
+        }
+        if (ch === '(') {
+          depth++;
+          out += ch;
+        } else if (ch === ')') {
+          depth--;
+          if (depth === 0) break;
+          out += ch;
+        } else {
+          out += ch;
+        }
+      }
+      return out;
+    };
+    const parsedReason = extractPdfLiteral(sigDictWindow, 'Reason');
+    const parsedLocation = extractPdfLiteral(sigDictWindow, 'Location');
+    const parsedFieldName = extractPdfLiteral(sigDictWindow, 'T');
 
     let revocationInfo = { revoked: false };
     let revocationCheckFailed = false;
@@ -974,9 +1030,9 @@ async function verifyPdfSignature(pdfBuffer) {
       publicKeyAlgorithm,
       publicKeySize,
       keyUsage: keyUsageList.length > 0 ? keyUsageList : ['digitalSignature', 'nonRepudiation'],
-      reason: reasonMatch ? reasonMatch[1] : null,
-      location: locationMatch ? locationMatch[1] : null,
-      signatureFieldName: fieldNameMatch ? fieldNameMatch[1] : `Signature${i + 1}`,
+      reason: parsedReason,
+      location: parsedLocation,
+      signatureFieldName: parsedFieldName || `Signature${i + 1}`,
       cmsInfo: `SignedData (Detached PKCS#7), Embedded Certs: ${(p7.certificates || []).length}, Digest: ${digestAlgName.toUpperCase()}${tsInfo.hasTrustedTimestamp ? ', RFC3161 TSA' : ''}`,
       signingTime: signingTime ? signingTime.toISOString() : null,
       hasTrustedTimestamp: tsInfo.hasTrustedTimestamp && tsInfo.valid,
@@ -1194,9 +1250,69 @@ async function verifyPdfSignature(pdfBuffer) {
   };
 }
 
+/**
+ * Verifies any PDF buffer cryptographically and validates its leaf certificate chain
+ * directly against the persisted DAS Root CA file on disk (`backend/storage/das-root-ca.crt`).
+ */
+async function verifyPdfFileOrBuffer(pdfBuffer, options = {}) {
+  const rootCaFilePath = options.rootCaPath || DAS_ROOT_CA_FILE_PATH;
+  const baseResult = await verifyPdfSignature(pdfBuffer);
+
+  let chainOkAgainstFile = false;
+  let rootCaFileCheck = null;
+
+  if (baseResult?.hasDigitalSignature) {
+    try {
+      const pdfString = Buffer.from(pdfBuffer).toString('binary');
+      const contentsMatches = [...pdfString.matchAll(/\/Contents\s*<([0-9a-fA-F\s]+)>/g)];
+      const latestContents = contentsMatches[contentsMatches.length - 1];
+      if (latestContents) {
+        const rawSig = Buffer.from(latestContents[1].replace(/\s+/g, ''), 'hex');
+        const sigDer = rawSig.subarray(0, getAsn1Length(rawSig));
+        const p7 = forge.pkcs7.messageFromAsn1(forge.asn1.fromDer(sigDer.toString('binary')));
+        const leafCert = findMatchingSignerCertificate(p7);
+        if (leafCert) {
+          rootCaFileCheck = verifyCertAgainstRootCaFile(leafCert, rootCaFilePath);
+          chainOkAgainstFile = Boolean(rootCaFileCheck.chainOk);
+        }
+      }
+    } catch (fileCheckErr) {
+      rootCaFileCheck = { chainOk: false, rootCaPath: rootCaFilePath, reason: fileCheckErr.message };
+    }
+  }
+
+  const integrityOk = Boolean(baseResult?.hasDigitalSignature && !baseResult?.tampered && baseResult?.integrityValid && baseResult?.signatureMathValid);
+  const certificateNotExpired = Boolean(baseResult?.hasDigitalSignature && baseResult?.status !== 'EXPIRED_CERTIFICATE' && baseResult?.certificateValid);
+  const chainOk = Boolean(chainOkAgainstFile || baseResult?.signer?.issuedByDasRootCa);
+  const overallVerified = Boolean(baseResult?.verified && integrityOk && chainOk && certificateNotExpired);
+
+  return {
+    verified: overallVerified,
+    status: overallVerified ? 'VALID' : (baseResult?.status || 'INVALID'),
+    hasDigitalSignature: Boolean(baseResult?.hasDigitalSignature),
+    integrityOk,
+    chainOk,
+    chainOkAgainstRootCaFile: chainOkAgainstFile,
+    certificateNotExpired,
+    subject: baseResult?.signer?.subjectDn || null,
+    issuer: baseResult?.signer?.issuerDn || null,
+    serialNumber: baseResult?.signer?.serialNumber || null,
+    hashAlgorithm: baseResult?.signer?.digestAlgorithm || null,
+    signatureAlgorithm: baseResult?.signer?.algorithm || null,
+    signaturesCount: baseResult?.signaturesCount || 0,
+    rootCaFilePath,
+    rootCaFileCheck,
+    message: overallVerified
+      ? 'Signature integrity OK, chain OK against DAS Root CA, certificate not expired.'
+      : (rootCaFileCheck && !rootCaFileCheck.chainOk ? `${baseResult?.message || ''} (${rootCaFileCheck.reason})`.trim() : baseResult?.message),
+    raw: baseResult,
+  };
+}
+
 module.exports = {
   signPdfDocument,
   verifyPdfSignature,
+  verifyPdfFileOrBuffer,
   drawModernVisibleSignatureCard,
   stampFinalWatermarkFallback,
   findMatchingSignerCertificate,
