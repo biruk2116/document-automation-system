@@ -17,11 +17,12 @@ const { htmlToPdfBuffer } = require('../utils/pdfGenerator');
 const { sendMail, templates } = require('../utils/emailService');
 const { recordAudit } = require('../utils/auditLog');
 const { getOrCreateApproverCertificate } = require('../utils/approverCertificateService');
-const { signPdfDocument, verifyPdfSignature, stampFinalWatermarkFallback } = require('../utils/pdfCryptoSigner');
+const { signPdfDocument, verifyPdfSignature, verifyPdfFileOrBuffer, stampFinalWatermarkFallback } = require('../utils/pdfCryptoSigner');
 const { retrieveDocumentPdfBuffer } = require('../utils/documentPdfService');
 const { evaluateIndependentVerification, formatRoleLabel } = require('../utils/verificationStatus');
 const { getPublicRootCaInfo } = require('../utils/approverCertificateService');
 const { publishNotificationEvent } = require('../utils/realtimeEvents');
+const { signDocViewToken } = require('../utils/jwt');
 require('dotenv').config();
 
 function triggerRealtimeProgressSync(docId) {
@@ -774,8 +775,15 @@ async function applyApproval(sigReq, req = null) {
     }
     console.log(`[signatures] Approver certificate ready. Serial: ${approverCert.serialNumber}`);
 
-    // 5. Generate unique, collision-resistant verification code on backend BEFORE visual embedding
-    const verificationCode = await generateUniqueVerificationCode(client);
+    // 5. Unify Public Verification Code with Document ID (doc_uuid) so each document has one single identifier
+    let verificationCode = doc.doc_uuid;
+    const dupCheck = await client.query(
+      'SELECT 1 FROM generated_docs WHERE verification_code = $1 AND id != $2 LIMIT 1',
+      [verificationCode, doc.id]
+    );
+    if (dupCheck.rows.length > 0) {
+      verificationCode = await generateUniqueVerificationCode(client);
+    }
 
     const meta = typeof doc.metadata === 'string' ? JSON.parse(doc.metadata) : (doc.metadata || {});
     const pieces = { ...(meta.renderPieces || {}) };
@@ -797,7 +805,11 @@ async function applyApproval(sigReq, req = null) {
         approverName: approver.full_name,
         verificationCode,
         verifyBaseUrl: CLIENT_URL,
+        certificateSerial: approverCert.serialNumber,
+        signedAt: timestamp,
       });
+      pieces.tamperProofFooterHtml = approvalFooterHtml;
+      pieces.certificateSerial = approverCert.serialNumber;
       const finalHtml = assembleDocumentHtml({
         headerHtml: pieces.headerHtml || '',
         bodyHtml: pieces.bodyHtml || '',
@@ -847,6 +859,7 @@ async function applyApproval(sigReq, req = null) {
     // 7. Mandatory Independent Post-Signing Verification BEFORE storage/finalization
     console.log('[signatures] Running mandatory cryptographic verification on newly signed PDF...');
     const postSignCheck = await verifyPdfSignature(signedPdfBuffer);
+    const rootFileCheck = await verifyPdfFileOrBuffer(signedPdfBuffer);
     if (
       !postSignCheck ||
       !postSignCheck.verified ||
@@ -854,11 +867,24 @@ async function applyApproval(sigReq, req = null) {
       !postSignCheck.signatureMathValid ||
       !postSignCheck.integrityValid ||
       !postSignCheck.certificateValid ||
-      postSignCheck.status !== 'VALID'
+      postSignCheck.status !== 'VALID' ||
+      !rootFileCheck.verified ||
+      !rootFileCheck.integrityOk ||
+      !rootFileCheck.chainOk ||
+      !rootFileCheck.certificateNotExpired
     ) {
-      throw new Error(`Signature verification failed prior to finalization: ${postSignCheck?.message || postSignCheck?.status || 'Invalid signature'}`);
+      throw new Error(`Signature verification failed prior to finalization: ${rootFileCheck?.message || postSignCheck?.message || postSignCheck?.status || 'Invalid signature'}`);
     }
-    console.log('[signatures] ✓ Signature verified cleanly (math, ByteRange integrity, X.509 CA chain, unrevoked).');
+    console.log('[signatures] ✓ Signature verified cleanly:', {
+      integrityOk: rootFileCheck.integrityOk,
+      chainOk: rootFileCheck.chainOk,
+      certificateNotExpired: rootFileCheck.certificateNotExpired,
+      subject: rootFileCheck.subject,
+      issuer: rootFileCheck.issuer,
+      serialNumber: rootFileCheck.serialNumber,
+      hashAlgorithm: rootFileCheck.hashAlgorithm,
+      rootCaFilePath: rootFileCheck.rootCaFilePath,
+    });
 
     // 8. Atomic signed PDF write + disk integrity readback check (never overwrite draft v1)
     const fileDir = path.dirname(resolvedPath);
@@ -878,7 +904,7 @@ async function applyApproval(sigReq, req = null) {
     if (diskHash !== newHash) {
       throw new Error('Signed PDF storage integrity verification failed (disk SHA-256 mismatch).');
     }
-    console.log(`[signatures] Signed FINAL PDF persisted & verified on disk: ${signedFilePath}`);
+    console.log(`[signatures] Signed FINAL PDF persisted & verified on disk -> ${signedFilePath}`);
 
     // 9. Compute canonical HMAC-SHA256 over finalization metadata (secret stays strictly on backend)
     const finalizedIso = timestamp.toISOString();
@@ -1171,14 +1197,18 @@ async function applyApproval(sigReq, req = null) {
     return {
       ok: true,
       docId: doc.id,
+      docUuid: doc.doc_uuid,
+      fileName: meta?.fileName || `${doc.doc_uuid || doc.id}.pdf`,
       status: 'final',
       verificationCode,
       approverId: approver.id,
+      approverRole: approver.role,
       signedAt: finalizedIso,
       hmac: cryptoHmac,
       finalizationHmac,
       serialNumber: signResult.serialNumber,
       algorithm: signResult.signatureAlgorithm,
+      signedFilePath,
     };
   } catch (err) {
     if (inTransaction) {
@@ -1283,6 +1313,11 @@ async function approveSignature(req, res) {
       return res.status(result.status).json({ success: false, message: result.message });
     }
 
+    const viewToken = signDocViewToken({ id: req.user.id, role: req.user.role, docId: result.docId });
+    const safeViewFileName = String(result.fileName || 'document.pdf').trim().replace(/["\\\r\n/]/g, '_');
+    const viewUrl = `/api/documents/${result.docId}/view/${encodeURIComponent(safeViewFileName)}?token=${encodeURIComponent(viewToken)}`;
+    console.log(`[signatures] Signed document ready to open in browser -> outputFilePath=${result.signedFilePath} viewUrl=${viewUrl}`);
+
     await recordAudit({ userId: req.user.id, docId: result.docId, action: 'SIGN', details: { event: 'approved', hmac: result.hmac, verificationCode: result.verificationCode }, req });
 
     return res.status(200).json({
@@ -1290,9 +1325,11 @@ async function approveSignature(req, res) {
       message: 'Document approved, cryptographically signed, verified, and finalized.',
       data: {
         docId: result.docId,
+        docUuid: result.docUuid,
         status: result.status || 'final',
         verificationCode: result.verificationCode,
         signedAt: result.signedAt,
+        viewUrl,
       },
     });
   } catch (err) {
@@ -1339,6 +1376,15 @@ async function approveSignatureByToken(req, res) {
       return res.status(result.status).json({ success: false, message: result.message });
     }
 
+    const viewToken = signDocViewToken({
+      id: result.approverId,
+      role: result.approverRole || 'approver',
+      docId: result.docId,
+    });
+    const safeViewFileName = String(result.fileName || 'document.pdf').trim().replace(/["\\\r\n/]/g, '_');
+    const viewUrl = `/api/documents/${result.docId}/view/${encodeURIComponent(safeViewFileName)}?token=${encodeURIComponent(viewToken)}`;
+    console.log(`[signatures] Signed document ready to open in browser -> outputFilePath=${result.signedFilePath} viewUrl=${viewUrl}`);
+
     await recordAudit({
       userId: result.approverId,
       docId: result.docId,
@@ -1352,9 +1398,11 @@ async function approveSignatureByToken(req, res) {
       message: 'Document approved, cryptographically signed, verified, and finalized.',
       data: {
         docId: result.docId,
+        docUuid: result.docUuid,
         status: result.status || 'final',
         verificationCode: result.verificationCode,
         signedAt: result.signedAt,
+        viewUrl,
       },
     });
   } catch (err) {
