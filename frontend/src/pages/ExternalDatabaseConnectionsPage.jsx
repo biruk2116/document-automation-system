@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { externalDbService } from '../services/templateService';
 import { useToast } from '../hooks/useToast';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 
 const DB_TYPES = [
   { value: 'mysql', label: 'MySQL (XAMPP)', defaultPort: 3306 },
@@ -242,7 +243,7 @@ export default function ExternalDatabaseConnectionsPage() {
                     : `${c.username ? `${c.username}@` : ''}${c.host}:${c.port}/${c.database}`}
                 </td>
                 <td><span className={`status-badge status-${c.status === 'connected' ? 'active' : 'archived'}`}>{c.status}</span></td>
-                <td>{c.last_tested_at ? new Date(c.last_tested_at).toLocaleString() : '—'}</td>
+                <td>{c.last_tested_at ? formatEthiopianDateTime(c.last_tested_at) : '—'}</td>
                 <td className="template-table-actions">
                   {confirmingDeleteId === c.id ? (
                     <div className="delete-confirm" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
