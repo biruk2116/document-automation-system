@@ -4,13 +4,13 @@ import { documentService } from '../../services/templateService';
 import { useToast } from '../../hooks/useToast';
 import StatusBadge from './StatusBadge';
 import SignatureDetailsModal from '../common/SignatureDetailsModal';
+import { formatEthiopianDate, ethiopianCurrentMonth } from '../../utils/ethiopianTime';
 
 const STATUSES = ['', 'draft', 'pending', 'final', 'signed', 'rejected', 'delivered'];
 const PAGE_SIZE = 10;
 
 function currentMonthValue() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return ethiopianCurrentMonth();
 }
 
 export default function ReportsSearchTab({ onJumpToTimeline }) {
@@ -201,7 +201,7 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
                       <td>{doc.generated_by_name}</td>
                       <td className="ar-cell-muted">{doc.approver_name || '—'}</td>
                       <td><StatusBadge status={doc.status} /></td>
-                      <td className="ar-cell-muted">{new Date(doc.generated_at).toLocaleDateString()}</td>
+                      <td className="ar-cell-muted">{formatEthiopianDate(doc.generated_at)}</td>
                       <td className="ar-cell-muted">
                         {doc.approval_time_minutes != null ? `${doc.approval_time_minutes}m` : '—'}
                       </td>
