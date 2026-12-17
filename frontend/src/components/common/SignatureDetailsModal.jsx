@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { signatureService } from '../../services/workflowService';
 import { getPublicRootCaDownloadUrl } from '../../services/publicService';
+import { formatEthiopianDateTime } from '../../utils/ethiopianTime';
 
 function toneStyle(val) {
   switch (val) {
@@ -48,11 +49,7 @@ function StatusPill({ value }) {
 
 function fmtDate(d) {
   if (!d) return 'N/A';
-  try {
-    return new Date(d).toLocaleString();
-  } catch {
-    return String(d);
-  }
+  return formatEthiopianDateTime(d);
 }
 
 function SectionCard({ title, children }) {
