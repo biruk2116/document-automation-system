@@ -5,6 +5,7 @@ import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { documentRequestService } from '../services/documentRequestService';
 import { ROLES } from '../utils/roles';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 import { IconGenerate, IconArrowRight } from '../components/common/ActionIcons';
 
 const STATUS_CONFIG = {
@@ -44,18 +45,7 @@ function getStatusBadge(st) {
 
 function formatDateTime(dtStr) {
   if (!dtStr) return '—';
-  try {
-    const d = new Date(dtStr);
-    return d.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return dtStr;
-  }
+  return formatEthiopianDateTime(dtStr);
 }
 
 export default function SuperAdminRequestsPage() {
@@ -79,6 +69,10 @@ export default function SuperAdminRequestsPage() {
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
 
+  // Generator delete confirmation state
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+
   // Chart Canvas Ref
   const statusChartRef = useRef(null);
   const statusChartInstance = useRef(null);
@@ -99,6 +93,21 @@ export default function SuperAdminRequestsPage() {
       if (!silent) showToast(err.message || 'Failed to load requests.', 'error');
     } finally {
       if (!silent) setLoading(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget?.id || deleting) return;
+    setDeleting(true);
+    try {
+      const res = await documentRequestService.deleteRequest(deleteTarget.id);
+      showToast(res?.message || 'Deleted successfully.', 'success');
+      setRequests((prev) => prev.filter((item) => item.id !== deleteTarget.id));
+      setDeleteTarget(null);
+    } catch (err) {
+      showToast(err.message || 'Failed to delete.', 'error');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -206,15 +215,15 @@ export default function SuperAdminRequestsPage() {
   return (
     <div style={{ padding: '20px 24px', width: '100%', maxWidth: '100%', boxSizing: 'border-box' }}>
       {/* Page Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 18 }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: '1.65rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
-            {isGenerator ? 'Assigned Documents' : 'Document Requests Management'}
+          <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
+            {isGenerator ? 'Assigned Documents' : 'Document Requests'}
           </h1>
-          <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '0.86rem' }}>
+          <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
             {isGenerator
               ? 'Documents assigned to you by the Super Admin.'
-              : 'Review recipient requests, verify authoritative identities, and manage workflows with full-screen inspection.'}
+              : 'Review incoming document requests and manage assignments.'}
           </p>
         </div>
       </div>
@@ -222,37 +231,37 @@ export default function SuperAdminRequestsPage() {
       {/* KPI & Status Overview Cards */}
       {isSuperAdmin && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14, marginBottom: 18 }}>
-          <div style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: 10, padding: '14px 18px', minHeight: 180, display: 'flex', flexDirection: 'column' }}>
+          <div style={{ background: 'var(--bg-secondary)', borderRadius: 8, padding: '14px 18px', minHeight: 180, display: 'flex', flexDirection: 'column' }}>
             <h3 style={{ margin: '0 0 8px', fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)' }}>Overall Requests by Status</h3>
             <div style={{ position: 'relative', flex: 1, minHeight: 140 }}>
               <canvas ref={statusChartRef} />
             </div>
           </div>
 
-          <div style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: 10, padding: '14px 18px', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ background: 'var(--bg-secondary)', borderRadius: 8, padding: '14px 18px', display: 'flex', flexDirection: 'column' }}>
             <h3 style={{ margin: '0 0 8px', fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)' }}>Requests KPI Summary</h3>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8, marginTop: 4 }}>
-              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6, border: '1px solid var(--border-color)' }}>
-                <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 700, textTransform: 'uppercase' }}>New / Pending</span>
-                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#F59E0B', marginTop: 2 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10, marginTop: 4 }}>
+              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6 }}>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontWeight: 600 }}>New / Pending</span>
+                <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#F59E0B', marginTop: 2 }}>
                   {(overviewStats.statusCounts?.Submitted || 0) + (overviewStats.statusCounts?.Pending || 0)}
                 </div>
               </div>
-              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6, border: '1px solid var(--border-color)' }}>
-                <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 700, textTransform: 'uppercase' }}>Assigned</span>
-                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#8B5CF6', marginTop: 2 }}>
+              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6 }}>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Assigned</span>
+                <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#8B5CF6', marginTop: 2 }}>
                   {overviewStats.statusCounts?.Assigned || 0}
                 </div>
               </div>
-              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6, border: '1px solid var(--border-color)' }}>
-                <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 700, textTransform: 'uppercase' }}>In Progress</span>
-                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#3B82F6', marginTop: 2 }}>
+              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6 }}>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontWeight: 600 }}>In Progress</span>
+                <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#3B82F6', marginTop: 2 }}>
                   {overviewStats.statusCounts?.['In Progress'] || 0}
                 </div>
               </div>
-              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6, border: '1px solid var(--border-color)' }}>
-                <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 700, textTransform: 'uppercase' }}>Completed</span>
-                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#10B981', marginTop: 2 }}>
+              <div style={{ background: 'var(--bg-tertiary)', padding: '10px 12px', borderRadius: 6 }}>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Completed</span>
+                <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#10B981', marginTop: 2 }}>
                   {(overviewStats.statusCounts?.Approved || 0) + (overviewStats.statusCounts?.Delivered || 0)}
                 </div>
               </div>
@@ -261,7 +270,7 @@ export default function SuperAdminRequestsPage() {
         </div>
       )}
 
-      {/* Clean, Modern Controls Bar (Removed 7-Tab Bar) */}
+      {/* Clean, Modern Controls Bar */}
       <div
         style={{
           display: 'flex',
@@ -270,16 +279,13 @@ export default function SuperAdminRequestsPage() {
           flexWrap: 'wrap',
           gap: 12,
           marginBottom: 16,
-          background: 'var(--bg-secondary)',
-          border: '1px solid var(--border-color)',
-          borderRadius: 8,
-          padding: '12px 16px',
+          padding: '8px 0',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', flex: 1 }}>
           <input
             type="text"
-            placeholder="Search by request number, recipient name, ID, document type…"
+            placeholder="Search by recipient name, ID, or document type…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             style={{
@@ -332,18 +338,18 @@ export default function SuperAdminRequestsPage() {
       {/* One prominent action: "Review Request →"                 */}
       {/* ======================================================== */}
       {loading ? (
-        <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-secondary)', background: 'var(--bg-secondary)', borderRadius: 10, border: '1px solid var(--border-color)' }}>
+        <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-secondary)', background: 'var(--bg-secondary)', borderRadius: 8 }}>
           Loading document requests…
         </div>
       ) : filteredRequests.length === 0 ? (
-        <div style={{ padding: 48, textAlign: 'center', background: 'var(--bg-secondary)', borderRadius: 10, border: '1px dashed var(--border-color)' }}>
+        <div style={{ padding: 48, textAlign: 'center', background: 'var(--bg-secondary)', borderRadius: 8 }}>
           <h4 style={{ margin: 0, fontWeight: 700, color: 'var(--text-primary)', fontSize: '1rem' }}>No document requests found</h4>
           <p style={{ margin: '6px 0 0', color: 'var(--text-secondary)', fontSize: '0.84rem' }}>
             Try clearing your search term or selecting a different status filter.
           </p>
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {filteredRequests.map((r) => {
             const isRejected = r.status === 'Rejected';
             const isDelivered = r.status === 'Delivered';
@@ -354,69 +360,50 @@ export default function SuperAdminRequestsPage() {
                 key={r.id}
                 style={{
                   background: 'var(--bg-secondary)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 10,
+                  borderRadius: 8,
                   padding: '16px 20px',
-                  boxShadow: 'var(--shadow-sm)',
-                  borderLeft: isRejected
-                    ? '4px solid #EF4444'
-                    : isDelivered
-                    ? '4px solid #059669'
-                    : isActionReq
-                    ? '4px solid #EC4899'
-                    : '4px solid var(--primary)',
                   display: 'flex',
+                  flexDirection: isGenerator ? 'column' : 'row',
                   justifyContent: 'space-between',
-                  alignItems: 'center',
+                  alignItems: isGenerator ? 'stretch' : 'center',
                   flexWrap: 'wrap',
-                  gap: 16,
-                  transition: 'transform 0.15s ease, box-shadow 0.15s ease',
+                  gap: 14,
                 }}
               >
                 {/* Left Block: Request Details */}
                 <div style={{ flex: 1, minWidth: 280 }}>
-                  {/* Top Line: Request Number, Status, Resubmit tag & Timestamp */}
+                  {/* Top Line: Title, Status, Resubmit tag & Generator Submission Date */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
-                    <span
+                    <div
                       style={{
-                        fontFamily: 'monospace',
-                        fontWeight: 800,
-                        fontSize: '0.96rem',
+                        fontSize: '1rem',
+                        fontWeight: 600,
                         color: 'var(--text-primary)',
+                        letterSpacing: '-0.01em',
                       }}
                     >
-                      {r.request_number}
-                    </span>
+                      {r.document_type || r.template_name || 'Official Document'}
+                    </div>
                     {getStatusBadge(r.status)}
                     {r.is_resubmitted && (
                       <span
                         style={{
-                          fontSize: '0.68rem',
-                          padding: '1px 6px',
-                          borderRadius: 4,
+                          fontSize: '0.72rem',
+                          padding: '2px 8px',
+                          borderRadius: 999,
                           background: '#FEF3C7',
                           color: '#B45309',
-                          fontWeight: 700,
+                          fontWeight: 600,
                         }}
                       >
                         Resubmitted
                       </span>
                     )}
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginLeft: 'auto' }}>
-                      {formatDateTime(r.created_at)}
-                    </span>
-                  </div>
-
-                  {/* Document Type Heading */}
-                  <div
-                    style={{
-                      fontSize: '1.02rem',
-                      fontWeight: 800,
-                      color: 'var(--text-primary)',
-                      marginBottom: 6,
-                    }}
-                  >
-                    {r.document_type || r.template_name || 'Official Document'}
+                    {isGenerator && (
+                      <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }}>
+                        {formatDateTime(r.created_at)}
+                      </span>
+                    )}
                   </div>
 
                   {/* Authoritative Recipient Identity Info Row */}
@@ -425,7 +412,7 @@ export default function SuperAdminRequestsPage() {
                       display: 'flex',
                       alignItems: 'center',
                       gap: 16,
-                      fontSize: '0.82rem',
+                      fontSize: '0.84rem',
                       color: 'var(--text-secondary)',
                       flexWrap: 'wrap',
                       marginBottom: 8,
@@ -433,14 +420,14 @@ export default function SuperAdminRequestsPage() {
                   >
                     <div>
                       <span>Recipient: </span>
-                      <strong style={{ color: 'var(--text-primary)' }}>
+                      <strong style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                         {r.requester_name || 'Authorized Recipient'}
                       </strong>
                     </div>
 
                     <div>
                       <span>ID: </span>
-                      <strong style={{ fontFamily: 'monospace', color: 'var(--primary)' }}>
+                      <strong style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--text-primary)', fontWeight: 600 }}>
                         {r.employee_id || '—'}
                       </strong>
                     </div>
@@ -453,17 +440,9 @@ export default function SuperAdminRequestsPage() {
                     </div>
 
                     {r.assigned_to_name && (
-                      <div
-                        style={{
-                          background: 'var(--bg-tertiary)',
-                          padding: '2px 8px',
-                          borderRadius: 4,
-                          fontSize: '0.74rem',
-                          color: 'var(--text-primary)',
-                          border: '1px solid var(--border-color)',
-                        }}
-                      >
-                        Generator: <strong>{r.assigned_to_name}</strong>
+                      <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                        <span>Generator: </span>
+                        <strong style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{r.assigned_to_name}</strong>
                       </div>
                     )}
                   </div>
@@ -485,32 +464,62 @@ export default function SuperAdminRequestsPage() {
                   </div>
                 </div>
 
-                {/* Right Block: Super Admin uses Review; Generator navigates directly to My Documents */}
-                <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                {/* Action Block: Centered "Generator" button for Generator; Review button for Super Admin */}
+                <div
+                  style={{
+                    flexShrink: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: isGenerator ? 'center' : 'flex-end',
+                    width: isGenerator ? '100%' : 'auto',
+                    paddingTop: isGenerator ? 4 : 0,
+                  }}
+                >
                   {isGenerator ? (
                     Boolean(r.assigned_to) &&
-                    Number(r.assigned_to) === Number(user?.id) &&
-                    ['Assigned', 'In Progress'].includes(r.status) &&
-                    !r.generated_doc_id && (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => navigate(`/documents?requestId=${encodeURIComponent(r.id)}`)}
-                        style={{
-                          padding: '6px 14px',
-                          fontSize: '0.8rem',
-                          fontWeight: 600,
-                          borderRadius: 6,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          lineHeight: 1.2,
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        <IconGenerate size={13} strokeWidth={2.2} />
-                        <span>Generate</span>
-                      </button>
+                    Number(r.assigned_to) === Number(user?.id) && (
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+                        {['Assigned', 'In Progress'].includes(r.status) && !r.generated_doc_id && (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            onClick={() => navigate(`/documents?requestId=${encodeURIComponent(r.id)}`)}
+                            style={{
+                              padding: '7px 18px',
+                              fontSize: '0.82rem',
+                              fontWeight: 600,
+                              borderRadius: 6,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              lineHeight: 1.2,
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            <IconGenerate size={13} strokeWidth={2.2} />
+                            <span>Generator</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(r)}
+                          style={{
+                            padding: '7px 14px',
+                            fontSize: '0.82rem',
+                            fontWeight: 600,
+                            borderRadius: 6,
+                            border: '1px solid #FECACA',
+                            background: '#FEF2F2',
+                            color: '#DC2626',
+                            cursor: 'pointer',
+                            lineHeight: 1.2,
+                            whiteSpace: 'nowrap',
+                          }}
+                          title="Delete assigned document request"
+                        >
+                          Delete
+                        </button>
+                      </div>
                     )
                   ) : (
                     <button
@@ -538,6 +547,64 @@ export default function SuperAdminRequestsPage() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div
+          className="modal-overlay"
+          onClick={() => !deleting && setDeleteTarget(null)}
+          style={{ zIndex: 1800 }}
+        >
+          <div
+            className="modal-panel"
+            style={{
+              maxWidth: 420,
+              padding: '22px 24px',
+              background: 'var(--bg-surface, #FFFFFF)',
+              borderRadius: 12,
+              border: '1px solid var(--border, #E2E8F0)',
+              boxShadow: '0 10px 25px rgba(0, 0, 0, 0.25)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ margin: '0 0 10px', fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary, #111827)' }}>
+              Delete Assigned Request?
+            </h3>
+            <p style={{ margin: '0 0 18px', fontSize: '0.85rem', color: 'var(--text-secondary, #4B5563)', lineHeight: 1.5 }}>
+              Are you sure you want to delete{' '}
+              <strong>{deleteTarget.document_type || deleteTarget.template_name || 'this request'}</strong>
+              {deleteTarget.requester_name ? ` for ${deleteTarget.requester_name}` : ''}?
+            </p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleting}
+                style={{ margin: 0 }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={deleting}
+                style={{
+                  background: '#DC2626',
+                  color: '#FFFFFF',
+                  border: 'none',
+                  borderRadius: 6,
+                  padding: '8px 16px',
+                  fontSize: '0.85rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {deleting ? 'Deleting…' : 'Delete'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

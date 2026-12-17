@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { templateService, dataSourceService, externalDbService, documentService } from '../services/templateService';
 import TemplateViewer from '../components/templates/TemplateViewer';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 
 function BackArrowIcon() {
   return (
@@ -92,7 +93,7 @@ export default function TemplateViewPage() {
                   : 'A4 Portrait (210 × 297 mm)'}
               </span>
               <span className={`status-badge status-${structuralData.status}`}>{structuralData.status}</span>
-              <span>Updated {new Date(structuralData.updated_at).toLocaleString()}</span>
+              <span>Updated {formatEthiopianDateTime(structuralData.updated_at)}</span>
             </div>
           </div>
 

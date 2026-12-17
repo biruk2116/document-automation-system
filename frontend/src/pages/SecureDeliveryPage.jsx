@@ -9,6 +9,7 @@ import {
   ownDelivery,
   downloadSecureDelivery,
 } from '../services/publicService';
+import { formatEthiopianDateTime, formatEthiopianDate } from '../utils/ethiopianTime';
 
 const API_BASE = import.meta.env?.VITE_API_URL || '/api';
 
@@ -215,45 +216,14 @@ export default function SecureDeliveryPage() {
   const [downloadError,   setDownloadError]   = useState(null);
 
   /* ─────────────────────────────────────────────────────────────────────
-     OTP SESSION SECURITY:
-     If the user leaves or hides the page (tab switch, close, navigation),
-     reset the in-memory otpVerified state.  The delivery token itself is
-     already consumed server-side (otp_verified_at / token_used_at stamped)
-     so re-opening the link will require a NEW OTP via Resend.
-     This prevents a shared device from showing the document to someone
-     who opens the browser tab later without re-verifying identity.
+     OTP SESSION PERSISTENCE:
+     Keep the verified session alive across temporary focus loss (e.g. file
+     upload dialogs for signature images, checking email, or refreshing the
+     same browser tab) until the single-use download finishes or ownership
+     is rejected. Other browsers/tabs without this sessionStorage marker still
+     require OTP verification.
   ───────────────────────────────────────────────────────────────────── */
-  useEffect(() => {
-    const handleHide = () => {
-      // Only reset if we're in the unlocked state — don't disturb the OTP
-      // entry screen itself (user may switch to email to get the code).
-      if (otpVerified) {
-        setOtpVerified(false);
-        setDetails(null);
-        if (blobUrlRef.current) {
-          URL.revokeObjectURL(blobUrlRef.current);
-          blobUrlRef.current = null;
-        }
-        setPdfBlobUrl(null);
-        setPdfError(null);
-        setOtpCode('');
-        setGateFeedback({ type: 'info', message: 'For your security, please verify your OTP again to continue.' });
-      }
-    };
-
-    // visibilitychange fires on tab switch / minimize / lock screen
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') handleHide();
-    });
-    // pagehide fires on navigation away / tab close
-    window.addEventListener('pagehide', handleHide);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleHide);
-      window.removeEventListener('pagehide', handleHide);
-    };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [otpVerified]);
+  const sessionKey = `sdp_unlocked_${token}`;
 
   /* ── Landing fetch ── */
   useEffect(() => {
@@ -261,16 +231,27 @@ export default function SecureDeliveryPage() {
     getSecureDeliveryLanding(token)
       .then(res => {
         if (cancelled) return;
-        setDocId(res.data?.docId || null);
-        setDeliveryId(res.data?.deliveryId || null);
-        // Do NOT restore otpVerified from server — always require OTP on page load
-        setOwnershipStatus(res.data?.ownershipStatus || 'PENDING');
-        setAlreadyDownloaded(Boolean(res.data?.alreadyDownloaded));
+        const d = res.data || {};
+        setDocId(d.docId || null);
+        setDeliveryId(d.deliveryId || null);
+        setOwnershipStatus(d.ownershipStatus || 'PENDING');
+        const downloaded = Boolean(d.alreadyDownloaded);
+        setAlreadyDownloaded(downloaded);
+        if (downloaded || d.ownershipStatus === 'REJECTED') {
+          try { sessionStorage.removeItem(sessionKey); } catch { /* ignore */ }
+          setOtpVerified(false);
+        } else {
+          let hasSession = false;
+          try { hasSession = sessionStorage.getItem(sessionKey) === '1'; } catch { /* ignore */ }
+          if (d.otpVerified && hasSession) {
+            setOtpVerified(true);
+          }
+        }
       })
       .catch(err => { if (!cancelled) setLandingError(err.message || 'This link is invalid or has expired.'); })
       .finally(() => { if (!cancelled) setLoadingLanding(false); });
     return () => { cancelled = true; };
-  }, [token]);
+  }, [token, sessionKey]);
 
   /* ── Fetch details + workflow state after OTP verified ── */
   useEffect(() => {
@@ -323,7 +304,11 @@ export default function SecureDeliveryPage() {
   const handleVerifyOtp = async () => {
     if (!otpCode.trim()) { setGateFeedback({ type: 'error', message: 'Enter the OTP code.' }); return; }
     setVerifyingOtp(true); setGateFeedback(null);
-    try { await verifySecureDeliveryOtp(token, otpCode.trim()); setOtpVerified(true); }
+    try {
+      await verifySecureDeliveryOtp(token, otpCode.trim());
+      try { sessionStorage.setItem(sessionKey, '1'); } catch { /* ignore */ }
+      setOtpVerified(true);
+    }
     catch (err) { setGateFeedback({ type: 'error', message: err.message || 'OTP verification failed.' }); }
     finally { setVerifyingOtp(false); }
   };
@@ -410,6 +395,18 @@ export default function SecureDeliveryPage() {
       setSignPreview(false);
       setDrawnSigData(null);
       if (signPhotoUrl) { URL.revokeObjectURL(signPhotoUrl); setSignPhotoUrl(null); }
+
+      // Refresh the inline PDF preview so the recipient immediately sees their name & signature inside the signature field
+      fetch(`${API_BASE}/secure-delivery/${encodeURIComponent(token)}/preview`)
+        .then(res => (res.ok ? res.blob() : null))
+        .then(blob => {
+          if (!blob) return;
+          if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+          const nextUrl = URL.createObjectURL(blob);
+          blobUrlRef.current = nextUrl;
+          setPdfBlobUrl(nextUrl);
+        })
+        .catch(() => {});
     }
     catch (err) { setSignError(err.message || 'Failed to submit signature.'); }
     finally { setSigning(false); }
@@ -433,9 +430,16 @@ export default function SecureDeliveryPage() {
     setDownloading(true); setDownloadError(null);
     try {
       const { url, filename } = await downloadSecureDelivery(token);
-      const a = document.createElement('a'); a.href = url; a.download = filename;
-      document.body.appendChild(a); a.click(); a.remove();
-      setDownloadDone(true); setAlreadyDownloaded(true);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 10000);
+      try { sessionStorage.removeItem(sessionKey); } catch { /* ignore */ }
+      setDownloadDone(true);
+      setAlreadyDownloaded(true);
     }
     catch (err) { setDownloadError(err.message || 'Failed to download.'); }
     finally { setDownloading(false); }
@@ -457,11 +461,18 @@ export default function SecureDeliveryPage() {
       default:           return false;
     }
   }
+  function isStepBlockingDownload(stepId) {
+    if (stepId === 'download') return false;
+    if (stepId === 'respond' && !wf?.requireResponse) return false;
+    return !isStepDone(stepId);
+  }
   const activeStep = steps.find(s => !isStepDone(s.id))?.id || 'download';
+  const blockingSteps = steps.filter(s => isStepBlockingDownload(s.id));
+  const readyToDownload = ownershipStatus === 'CONFIRMED' && blockingSteps.length === 0;
 
   const sectionStyle = (stepId) => ({
-    opacity: (!wfEnabled || isStepDone(stepId) || activeStep === stepId) ? 1 : 0.45,
-    pointerEvents: (!wfEnabled || activeStep === stepId || isStepDone(stepId)) ? 'auto' : 'none',
+    opacity: (!wfEnabled || isStepDone(stepId) || activeStep === stepId || (stepId === 'download' && readyToDownload)) ? 1 : 0.45,
+    pointerEvents: (!wfEnabled || activeStep === stepId || isStepDone(stepId) || (stepId === 'download' && readyToDownload)) ? 'auto' : 'none',
     transition: 'opacity .2s',
   });
 
@@ -517,9 +528,8 @@ export default function SecureDeliveryPage() {
             </Card>
           )}
 
-          {/* Already used */}
-          {!loadingLanding && !landingError &&
-            (alreadyDownloaded || ownershipStatus === 'CONFIRMED') && !otpVerified && (
+          {/* Already used (only after single-use download completed) */}
+          {!loadingLanding && !landingError && alreadyDownloaded && !otpVerified && (
             <Card style={{ maxWidth: 480, margin: '60px auto 0', borderColor: '#BBF7D0', textAlign: 'center' }}>
               <CheckCircleIcon size={44} color="#16A34A"/>
               <h2 style={{ margin: '12px 0 6px', fontSize: '1.05rem', color: '#15803D' }}>
@@ -649,7 +659,7 @@ export default function SecureDeliveryPage() {
                       <p style={{ margin: 0, fontWeight: 700, fontSize: '0.93rem', color: 'var(--text-primary)' }}>{details.document?.templateName || '—'}</p>
                       <p style={{ margin: '2px 0 0', color: 'var(--text-secondary)', fontSize: '0.82rem' }}>
                         {details.document?.docId}
-                        {details.document?.generatedAt ? ` · ${new Date(details.document.generatedAt).toLocaleDateString()}` : ''}
+                        {details.document?.generatedAt ? ` · ${formatEthiopianDate(details.document.generatedAt)}` : ''}
                       </p>
                     </div>
                     {wf?.userType && (
@@ -739,7 +749,7 @@ export default function SecureDeliveryPage() {
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--success-text)', fontWeight: 600, fontSize: '0.88rem', marginBottom: wfResponse ? 8 : 0 }}>
                         <CheckCircleIcon size={18} color="var(--success-text)"/>
-                        Acknowledged {new Date(wfAcknowledgedAt).toLocaleString()}
+                        Acknowledged {formatEthiopianDateTime(wfAcknowledgedAt)}
                       </div>
                       {wfResponse && (
                         <blockquote style={{
@@ -818,7 +828,7 @@ export default function SecureDeliveryPage() {
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#16A34A', fontWeight: 600, fontSize: '0.88rem', marginBottom: 6 }}>
                         <CheckCircleIcon size={18} color="#16A34A"/>
-                        Signed and submitted {new Date(wfSignedAt).toLocaleString()}
+                        Signed and submitted {formatEthiopianDateTime(wfSignedAt)}
                       </div>
                       <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
                         The document issuer has been notified and can view your signed submission.
@@ -870,7 +880,7 @@ export default function SecureDeliveryPage() {
                           />
                         )}
                         <p style={{ margin: '6px 0 0', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                          {new Date().toLocaleDateString()}
+                          {formatEthiopianDate(new Date())}
                         </p>
                       </div>
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1267,13 +1277,12 @@ export default function SecureDeliveryPage() {
                     </p>
                   </div>
                 ) : (() => {
-                  const precedingDone = steps.filter(s => s.id !== 'download').every(s => isStepDone(s.id));
-                  const canDownload   = ownershipStatus === 'CONFIRMED' && precedingDone;
+                  const canDownload = readyToDownload;
                   return (
                     <>
-                      {!canDownload && (
+                      {!canDownload && blockingSteps.length > 0 && (
                         <p style={{ margin: '0 0 10px', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-                          Complete the steps above to unlock the download.
+                          Complete {blockingSteps.map(s => s.label).join(', ')} above to unlock the download.
                         </p>
                       )}
                       <ActionBtn onClick={handleDownload} loading={downloading}

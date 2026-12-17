@@ -1,6 +1,17 @@
 import { api, getAuthToken } from './api';
 
-const BASE_URL = import.meta.env.VITE_API_URL || '/api';
+const BASE_URL = import.meta.env?.VITE_API_URL || '/api';
+
+export function resolveDirectDocUrl(relativeOrAbsolutePath) {
+  if (!relativeOrAbsolutePath) return '';
+  if (/^https?:\/\//i.test(relativeOrAbsolutePath)) return relativeOrAbsolutePath;
+  const normalized = relativeOrAbsolutePath.startsWith('/') ? relativeOrAbsolutePath : `/${relativeOrAbsolutePath}`;
+  if (BASE_URL === '/api') {
+    return normalized;
+  }
+  const backendOrigin = BASE_URL.replace(/\/api\/?$/, '');
+  return `${backendOrigin}${normalized}`;
+}
 
 export const templateService = {
   getAll: (filters = {}) => {
@@ -63,6 +74,10 @@ export const documentService = {
   validateBulk: (payload) => api.post('/documents/validate-bulk', payload),
   generateBulk: (payload) => api.post('/documents/generate/bulk', payload),
   getBulkStatus: (jobId) => api.get(`/documents/bulk-status/${jobId}`),
+  getDirectViewUrl: async (id) => {
+    const res = await api.get(`/documents/${id}/view-link`);
+    return resolveDirectDocUrl(res?.data?.viewUrl);
+  },
   /**
    * Streams a generated document's PDF (by numeric doc id) as a blob and hands back
    * an object URL — used both to open it inline in a new tab (View) and to trigger a

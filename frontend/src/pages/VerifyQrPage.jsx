@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { verifyByQrId } from '../services/publicService';
 import brandLogo from '../assets/brand-logo.png';
+import { formatEthiopianDate } from '../utils/ethiopianTime';
 
 const STATUS_COPY = {
   VALID: { title: 'Document is Valid', tone: 'ok' },
@@ -129,13 +130,13 @@ export default function VerifyQrPage() {
                 {result.generatedAt && (
                   <div className="flex justify-between">
                     <span className="text-slate-500 font-sans">Generated:</span>
-                    <span className="text-slate-900 dark:text-white font-sans">{new Date(result.generatedAt).toLocaleDateString()}</span>
+                    <span className="text-slate-900 dark:text-white font-sans">{formatEthiopianDate(result.generatedAt)}</span>
                   </div>
                 )}
                 {result.status === 'REVOKED' && result.revokedAt && (
                   <div className="flex justify-between text-red-600 dark:text-red-400">
                     <span className="font-sans">Revoked:</span>
-                    <span className="font-sans">{new Date(result.revokedAt).toLocaleDateString()}</span>
+                    <span className="font-sans">{formatEthiopianDate(result.revokedAt)}</span>
                   </div>
                 )}
                 {result.status === 'INVALID' && (

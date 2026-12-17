@@ -1,20 +1,14 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { verifyByVerificationCode } from '../services/publicService';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 import brandLogo from '../assets/brand-logo.png';
 
-const CODE_REGEX = /^DAS-\d{4}-[A-Z0-9]{6,12}$/;
+const CODE_REGEX = /^(DAS-\d{4}-[A-Z0-9]{6,12}|DOC-\d{8}-[A-Z0-9]{4,12})$/;
 
 function formatDate(isoStr) {
   if (!isoStr) return 'N/A';
-  try {
-    return new Date(isoStr).toLocaleString('en-US', {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    });
-  } catch {
-    return String(isoStr);
-  }
+  return formatEthiopianDateTime(isoStr, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 function statusPillClass(val) {
@@ -145,7 +139,7 @@ export default function VerifyDocumentPage() {
                     setVerificationCode(e.target.value);
                     if (validationError) setValidationError(null);
                   }}
-                  placeholder="Verification Code (e.g. DAS-2026-K8M4R9P2)"
+                  placeholder="Document ID / Verification Code (e.g. DOC-20261217-XXXXX)"
                   autoComplete="off"
                   className="w-full h-11 px-4 rounded-lg border-2 border-[#0856C3] dark:border-[#2563EB] bg-white dark:bg-[#0B1118] text-sm font-mono uppercase tracking-wider text-slate-900 dark:text-white placeholder:normal-case placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0856C3]/30"
                 />

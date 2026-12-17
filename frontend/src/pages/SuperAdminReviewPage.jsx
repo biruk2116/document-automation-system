@@ -4,6 +4,7 @@ import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { documentRequestService } from '../services/documentRequestService';
 import { ROLES } from '../utils/roles';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 import {
   IconClose,
   IconGenerate,
@@ -27,15 +28,6 @@ const STATUS_CONFIG = {
   Rejected: { label: 'Rejected', color: '#EF4444', bg: 'rgba(239, 68, 68, 0.12)', border: 'rgba(239, 68, 68, 0.35)' },
   Archived: { label: 'Archived', color: '#64748b', bg: 'rgba(100, 116, 139, 0.12)', border: 'rgba(100, 116, 139, 0.35)' },
 };
-
-const PREDEFINED_REJECTION_REASONS = [
-  { key: 'invalid_info', label: 'Invalid or incorrect information' },
-  { key: 'missing_info', label: 'Required information is missing' },
-  { key: 'doc_unavailable', label: 'Requested document type unavailable' },
-  { key: 'requirements_not_met', label: 'Request does not meet requirements' },
-  { key: 'duplicate_request', label: 'Duplicate request' },
-  { key: 'other', label: 'Other reason' },
-];
 
 function getStatusBadge(st) {
   const conf = STATUS_CONFIG[st] || STATUS_CONFIG['Pending'];
@@ -62,18 +54,7 @@ function getStatusBadge(st) {
 
 function formatDateTime(dtStr) {
   if (!dtStr) return '—';
-  try {
-    const d = new Date(dtStr);
-    return d.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return dtStr;
-  }
+  return formatEthiopianDateTime(dtStr);
 }
 
 export default function SuperAdminReviewPage() {
@@ -92,7 +73,6 @@ export default function SuperAdminReviewPage() {
 
   // Rejection Modal
   const [showRejectModal, setShowRejectModal] = useState(false);
-  const [rejectionCategory, setRejectionCategory] = useState('invalid_info');
   const [rejectionExplanation, setRejectionExplanation] = useState('');
   const [allowResubmission, setAllowResubmission] = useState(true);
   const [rejecting, setRejecting] = useState(false);
@@ -145,13 +125,12 @@ export default function SuperAdminReviewPage() {
   const handleConfirmRejection = async (e) => {
     e.preventDefault();
     if (!rejectionExplanation.trim()) {
-      showToast('Rejection explanation is required.', 'error');
+      showToast('Please enter a reason for rejecting this request.', 'error');
       return;
     }
     setRejecting(true);
     try {
       await documentRequestService.rejectRequest(request.id, {
-        rejection_category: rejectionCategory,
         rejection_explanation: rejectionExplanation.trim(),
         allow_resubmission: allowResubmission,
       });
@@ -194,7 +173,7 @@ export default function SuperAdminReviewPage() {
     setDeleting(true);
     try {
       const res = await documentRequestService.deleteRequest(request.id);
-      showToast(res.message || `Request ${request.request_number} deleted and archived successfully.`, 'success');
+      showToast(res.message || 'Request deleted and archived successfully.', 'success');
       setShowDeleteModal(false);
       navigate('/admin/document-requests', { replace: true });
     } catch (err) {
@@ -222,7 +201,7 @@ export default function SuperAdminReviewPage() {
           style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
         >
           <IconArrowLeft size={14} strokeWidth={2} />
-          <span>Return to Document Requests</span>
+          <span>Back</span>
         </button>
       </div>
     );
@@ -249,7 +228,7 @@ export default function SuperAdminReviewPage() {
           }}
         >
           <IconArrowLeft size={13} strokeWidth={2} />
-          <span>Back to Document Requests</span>
+          <span>Back</span>
         </button>
       </div>
 
@@ -257,30 +236,27 @@ export default function SuperAdminReviewPage() {
       <div
         style={{
           background: 'var(--bg-secondary)',
-          border: '1px solid var(--border-color)',
-          borderRadius: 10,
-          padding: '18px 24px',
+          borderRadius: 8,
+          padding: '18px 22px',
           marginBottom: 16,
-          boxShadow: 'var(--shadow-sm)',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: '1.18rem', fontWeight: 800, fontFamily: 'monospace', color: 'var(--text-primary)' }}>
-            {request.request_number}
-          </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6, flexWrap: 'wrap' }}>
+          <h1 style={{ margin: 0, fontSize: '1.3rem', fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
+            {request.document_type || request.template_name || 'Official Document Request'}
+          </h1>
           {getStatusBadge(request.status)}
           {request.is_resubmitted && (
-            <span style={{ fontSize: '0.7rem', padding: '1px 7px', borderRadius: 4, background: '#FEF3C7', color: '#B45309', fontWeight: 700 }}>
+            <span style={{ fontSize: '0.72rem', padding: '2px 8px', borderRadius: 999, background: '#FEF3C7', color: '#B45309', fontWeight: 600 }}>
               Resubmitted
             </span>
           )}
         </div>
-        <h1 style={{ margin: 0, fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-          {request.document_type || request.template_name || 'Official Document Request'}
-        </h1>
-        <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '0.82rem' }}>
-          Submitted on {formatDateTime(request.created_at)}
-        </p>
+        {!isSuperAdmin && (
+          <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '0.84rem', fontVariantNumeric: 'tabular-nums' }}>
+            Submitted on {formatDateTime(request.created_at)}
+          </p>
+        )}
       </div>
 
       {/* ======================================================== */}
@@ -289,11 +265,9 @@ export default function SuperAdminReviewPage() {
       <div
         style={{
           background: 'var(--bg-secondary)',
-          border: '1px solid var(--border-color)',
-          borderRadius: 10,
+          borderRadius: 8,
           padding: '18px 22px',
           marginBottom: 16,
-          boxShadow: 'var(--shadow-sm)',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 14 }}>
@@ -303,11 +277,9 @@ export default function SuperAdminReviewPage() {
           <h3
             style={{
               margin: 0,
-              fontSize: '0.86rem',
-              fontWeight: 700,
-              textTransform: 'uppercase',
-              letterSpacing: '0.4px',
-              color: 'var(--text-secondary)',
+              fontSize: '0.9rem',
+              fontWeight: 600,
+              color: 'var(--text-primary)',
             }}
           >
             Request Summary
@@ -324,69 +296,62 @@ export default function SuperAdminReviewPage() {
           }}
         >
           <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
-              Request Number
-            </span>
-            <strong style={{ color: 'var(--text-primary)', fontFamily: 'monospace', fontSize: '0.92rem' }}>
-              {request.request_number}
-            </strong>
-          </div>
-
-          <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
               Current Status
             </span>
-            <div style={{ marginTop: 2 }}>{getStatusBadge(request.status)}</div>
+            <div style={{ marginTop: 4 }}>{getStatusBadge(request.status)}</div>
           </div>
 
           <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
               Recipient Name
             </span>
-            <strong style={{ color: 'var(--text-primary)', fontSize: '0.92rem' }}>
+            <strong style={{ color: 'var(--text-primary)', fontWeight: 600, fontSize: '0.9rem' }}>
               {request.requester_name || 'Authorized Recipient'}
             </strong>
           </div>
 
           <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
               Registered Email
             </span>
-            <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+            <span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
               {request.requester_email || '—'}
             </span>
           </div>
 
           <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
-              Student / Employee ID
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
+              ID
             </span>
-            <span style={{ color: 'var(--primary)', fontFamily: 'monospace', fontWeight: 700, fontSize: '0.92rem' }}>
+            <span style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', fontWeight: 600, fontSize: '0.9rem' }}>
               {request.employee_id || '—'}
             </span>
           </div>
 
           <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
               Requested Document Type
             </span>
-            <strong style={{ color: 'var(--text-primary)' }}>
+            <strong style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
               {request.document_type || request.template_name || 'Official Document'}
             </strong>
           </div>
 
-          <div>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
-              Submission Date
-            </span>
-            <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
-              {formatDateTime(request.created_at)}
-            </span>
-          </div>
+          {!isSuperAdmin && (
+            <div>
+              <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
+                Submission Date
+              </span>
+              <span style={{ color: 'var(--text-primary)', fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>
+                {formatDateTime(request.created_at)}
+              </span>
+            </div>
+          )}
 
           {request.assigned_to_name && (
             <div>
-              <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+              <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
                 Assigned Generator
               </span>
               <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
@@ -395,40 +360,26 @@ export default function SuperAdminReviewPage() {
             </div>
           )}
 
-          {request.priority && (
+          {!isSuperAdmin && request.due_date && (
             <div>
-              <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
-                Priority
-              </span>
-              <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
-                {request.priority}
-              </span>
-            </div>
-          )}
-
-          {request.due_date && (
-            <div>
-              <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600 }}>
+              <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500 }}>
                 Due Date
               </span>
-              <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+              <span style={{ color: 'var(--text-primary)', fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>
                 {formatDateTime(request.due_date)}
               </span>
             </div>
           )}
         </div>
 
-        {request.assignment_instructions && (
+        {!isSuperAdmin && request.assignment_instructions && (
           <div style={{ marginTop: 10 }}>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600, marginBottom: 4 }}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500, marginBottom: 4 }}>
               Assignment Instructions
             </span>
             <div
               style={{
-                background: 'var(--bg-primary)',
-                border: '1px solid var(--border-color)',
-                borderRadius: 6,
-                padding: '9px 14px',
+                padding: '6px 0',
                 color: 'var(--text-primary)',
                 fontSize: '0.84rem',
                 lineHeight: 1.45,
@@ -441,17 +392,14 @@ export default function SuperAdminReviewPage() {
 
         {/* Description / Purpose */}
         <div style={{ marginTop: 10 }}>
-          <span style={{ color: 'var(--text-secondary)', fontSize: '0.72rem', display: 'block', fontWeight: 600, marginBottom: 4 }}>
+          <span style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', display: 'block', fontWeight: 500, marginBottom: 4 }}>
             Description &amp; Purpose
           </span>
           <div
             style={{
-              background: 'var(--bg-primary)',
-              border: '1px solid var(--border-color)',
-              borderRadius: 6,
-              padding: '10px 14px',
+              padding: '4px 0',
               color: 'var(--text-primary)',
-              fontSize: '0.85rem',
+              fontSize: '0.86rem',
               lineHeight: 1.5,
             }}
           >
@@ -484,11 +432,11 @@ export default function SuperAdminReviewPage() {
           }}
         >
           <div style={{ fontWeight: 700, color: '#DC2626', fontSize: '0.9rem' }}>
-            Request Rejected: {request.rejection_reason}
+            Request Rejected: {request.rejection_explanation || request.rejection_reason}
           </div>
-          {request.rejection_explanation && (
+          {request.rejection_reason && request.rejection_explanation && request.rejection_reason !== request.rejection_explanation && (
             <div style={{ color: '#B91C1C', marginTop: 4, fontSize: '0.82rem' }}>
-              <strong>Explanation:</strong> {request.rejection_explanation}
+              {request.rejection_reason}
             </div>
           )}
           <div style={{ fontSize: '0.75rem', color: '#B91C1C', marginTop: 4 }}>
@@ -500,14 +448,18 @@ export default function SuperAdminReviewPage() {
       {/* ======================================================== */}
       {/* SUPER ADMIN DECISION ACTIONS (Compact, Aligned)         */}
       {/* ======================================================== */}
-      {isSuperAdmin && (
+      {isSuperAdmin && (() => {
+        const isGeneratorAssigned = Boolean(
+          request.assigned_to ||
+          request.assigned_to_name ||
+          ['Assigned', 'In Progress', 'Completed', 'Delivered'].includes(request.status)
+        );
+        return (
         <div
           style={{
             background: 'var(--bg-secondary)',
-            border: '1px solid var(--border-color)',
-            borderRadius: 10,
+            borderRadius: 8,
             padding: '16px 20px',
-            boxShadow: 'var(--shadow-sm)',
             marginBottom: 20,
           }}
         >
@@ -518,11 +470,9 @@ export default function SuperAdminReviewPage() {
             <h3
               style={{
                 margin: 0,
-                fontSize: '0.82rem',
-                fontWeight: 700,
-                textTransform: 'uppercase',
-                letterSpacing: '0.4px',
-                color: 'var(--text-secondary)',
+                fontSize: '0.9rem',
+                fontWeight: 600,
+                color: 'var(--text-primary)',
               }}
             >
               Administrative Actions
@@ -537,19 +487,19 @@ export default function SuperAdminReviewPage() {
               flexWrap: 'wrap',
             }}
           >
-            {/* 1. Generate Directly */}
-            {!['Delivered', 'Rejected', 'Archived'].includes(request.status) && !request.generated_doc_id && (
+            {/* 1. Generate Directly (hidden once generator is assigned) */}
+            {!isGeneratorAssigned && !['Delivered', 'Rejected', 'Archived'].includes(request.status) && !request.generated_doc_id && (
               <button
                 type="button"
                 className="btn-primary"
                 onClick={() => navigate(`/documents?requestId=${encodeURIComponent(request.id)}`, { state: { activeRequest: request } })}
                 style={{
-                  fontSize: '0.78rem',
-                  padding: '5px 11px',
+                  fontSize: '0.8rem',
+                  padding: '6px 12px',
                   fontWeight: 600,
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 5,
+                  gap: 6,
                   whiteSpace: 'nowrap',
                   flexShrink: 0,
                 }}
@@ -559,28 +509,28 @@ export default function SuperAdminReviewPage() {
               </button>
             )}
 
-            {/* 2. Assign to Generator */}
-            {!['Delivered', 'Archived'].includes(request.status) && (
+            {/* 2. Assign to Generator (hidden once generator is assigned) */}
+            {!isGeneratorAssigned && !['Delivered', 'Archived'].includes(request.status) && (
               <button
                 type="button"
                 className="btn-secondary"
                 onClick={() => {
                   setSelectedGeneratorId(request.assigned_to ? String(request.assigned_to) : '');
                   setAssignmentPriority(request.priority || 'Normal');
-                  setAssignmentDueDate(request.due_date ? request.due_date.split('T')[0] : '');
-                  setAssignmentInstructions(request.assignment_instructions || '');
+                  setAssignmentDueDate('');
+                  setAssignmentInstructions('');
                   setShowAssignModal(true);
                 }}
                 style={{
-                  fontSize: '0.78rem',
-                  padding: '5px 11px',
+                  fontSize: '0.8rem',
+                  padding: '6px 12px',
                   fontWeight: 600,
                   background: 'var(--bg-primary)',
                   color: 'var(--text-primary)',
                   borderColor: 'var(--border-color)',
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 5,
+                  gap: 6,
                   whiteSpace: 'nowrap',
                   flexShrink: 0,
                 }}
@@ -590,19 +540,18 @@ export default function SuperAdminReviewPage() {
               </button>
             )}
 
-            {/* 3. Reject Request */}
-            {!['Delivered', 'Rejected', 'Archived'].includes(request.status) && (
+            {/* 3. Reject Request (hidden once generator is assigned) */}
+            {!isGeneratorAssigned && !['Delivered', 'Rejected', 'Archived'].includes(request.status) && (
               <button
                 type="button"
                 onClick={() => {
-                  setRejectionCategory('invalid_info');
                   setRejectionExplanation('');
                   setAllowResubmission(true);
                   setShowRejectModal(true);
                 }}
                 style={{
-                  fontSize: '0.78rem',
-                  padding: '5px 11px',
+                  fontSize: '0.8rem',
+                  padding: '6px 12px',
                   fontWeight: 600,
                   borderRadius: 6,
                   color: '#EF4444',
@@ -611,7 +560,7 @@ export default function SuperAdminReviewPage() {
                   cursor: 'pointer',
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 5,
+                  gap: 6,
                   whiteSpace: 'nowrap',
                   flexShrink: 0,
                 }}
@@ -621,13 +570,13 @@ export default function SuperAdminReviewPage() {
               </button>
             )}
 
-            {/* 6. Delete Request (Safe Soft Archival with Confirmation) */}
+            {/* 4. Delete Request (Always kept for Super Admin) */}
             <button
               type="button"
               onClick={() => setShowDeleteModal(true)}
               style={{
-                fontSize: '0.78rem',
-                padding: '5px 11px',
+                fontSize: '0.8rem',
+                padding: '6px 12px',
                 fontWeight: 600,
                 color: 'var(--text-secondary)',
                 background: 'transparent',
@@ -636,7 +585,7 @@ export default function SuperAdminReviewPage() {
                 cursor: 'pointer',
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: 5,
+                gap: 6,
                 whiteSpace: 'nowrap',
                 flexShrink: 0,
                 transition: 'color 0.15s ease, border-color 0.15s ease, background 0.15s ease',
@@ -657,20 +606,19 @@ export default function SuperAdminReviewPage() {
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Generator Action: Navigate directly to My Documents without generating first */}
       {!isSuperAdmin && isAssignedGenerator && ['Assigned', 'In Progress'].includes(request.status) && !request.generated_doc_id && (
         <div
           style={{
             background: 'var(--bg-secondary)',
-            border: '1px solid var(--border-color)',
-            borderRadius: 10,
+            borderRadius: 8,
             padding: '16px 20px',
-            boxShadow: 'var(--shadow-sm)',
             marginBottom: 20,
             display: 'flex',
-            justifyContent: 'flex-end',
+            justifyContent: 'center',
           }}
         >
           <button
@@ -678,16 +626,16 @@ export default function SuperAdminReviewPage() {
             className="btn-primary"
             onClick={() => navigate(`/documents?requestId=${encodeURIComponent(request.id)}`)}
             style={{
-              fontSize: '0.82rem',
-              padding: '7px 16px',
-              fontWeight: 700,
+              fontSize: '0.84rem',
+              padding: '8px 20px',
+              fontWeight: 600,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
             }}
           >
             <IconGenerate size={14} strokeWidth={2.2} />
-            <span>Generate</span>
+            <span>Generator</span>
           </button>
         </div>
       )}
@@ -724,8 +672,8 @@ export default function SuperAdminReviewPage() {
             </h3>
 
             <form onSubmit={handleConfirmAssignment}>
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
+              <div style={{ marginBottom: 16 }}>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: 6, color: 'var(--text-primary)' }}>
                   Select Generator <span style={{ color: '#EF4444' }}>*</span>
                 </label>
                 <select
@@ -734,7 +682,7 @@ export default function SuperAdminReviewPage() {
                   required
                   style={{
                     width: '100%',
-                    padding: '7px 10px',
+                    padding: '8px 10px',
                     borderRadius: 6,
                     border: '1px solid var(--border-color)',
                     background: 'var(--bg-primary)',
@@ -749,74 +697,6 @@ export default function SuperAdminReviewPage() {
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 12 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
-                    Priority
-                  </label>
-                  <select
-                    value={assignmentPriority}
-                    onChange={(e) => setAssignmentPriority(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '7px 10px',
-                      borderRadius: 6,
-                      border: '1px solid var(--border-color)',
-                      background: 'var(--bg-primary)',
-                      color: 'var(--text-primary)',
-                      fontSize: '0.84rem',
-                    }}
-                  >
-                    <option value="Low">Low</option>
-                    <option value="Normal">Normal</option>
-                    <option value="High">High</option>
-                    <option value="Urgent">Urgent</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
-                    Due Date
-                  </label>
-                  <input
-                    type="date"
-                    value={assignmentDueDate}
-                    onChange={(e) => setAssignmentDueDate(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '7px 10px',
-                      borderRadius: 6,
-                      border: '1px solid var(--border-color)',
-                      background: 'var(--bg-primary)',
-                      color: 'var(--text-primary)',
-                      fontSize: '0.84rem',
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ marginBottom: 16 }}>
-                <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
-                  Instructions / Notes
-                </label>
-                <textarea
-                  rows={3}
-                  value={assignmentInstructions}
-                  onChange={(e) => setAssignmentInstructions(e.target.value)}
-                  placeholder="Optional generation guidelines or notes for the generator…"
-                  style={{
-                    width: '100%',
-                    padding: '7px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--bg-primary)',
-                    color: 'var(--text-primary)',
-                    fontSize: '0.84rem',
-                    boxSizing: 'border-box',
-                  }}
-                />
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -877,49 +757,26 @@ export default function SuperAdminReviewPage() {
             </p>
 
             <form onSubmit={handleConfirmRejection}>
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
-                  Rejection Category
-                </label>
-                <select
-                  value={rejectionCategory}
-                  onChange={(e) => setRejectionCategory(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '7px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--bg-primary)',
-                    color: 'var(--text-primary)',
-                    fontSize: '0.84rem',
-                  }}
-                >
-                  {PREDEFINED_REJECTION_REASONS.map((r) => (
-                    <option key={r.key} value={r.key}>
-                      {r.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, marginBottom: 4, color: 'var(--text-primary)' }}>
-                  Rejection Explanation <span style={{ color: '#EF4444' }}>*</span>
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: 6, color: 'var(--text-primary)' }}>
+                  Rejection Reason <span style={{ color: '#EF4444' }}>*</span>
                 </label>
                 <textarea
-                  rows={3}
+                  rows={4}
                   value={rejectionExplanation}
                   onChange={(e) => setRejectionExplanation(e.target.value)}
-                  placeholder="Detail the specific reason for rejecting this request…"
+                  placeholder="Write the reason for rejecting this request…"
                   required
+                  autoFocus
                   style={{
                     width: '100%',
-                    padding: '7px 10px',
+                    padding: '9px 12px',
                     borderRadius: 6,
                     border: '1px solid var(--border-color)',
                     background: 'var(--bg-primary)',
                     color: 'var(--text-primary)',
-                    fontSize: '0.84rem',
+                    fontSize: '0.86rem',
+                    lineHeight: 1.5,
                     boxSizing: 'border-box',
                   }}
                 />
@@ -997,7 +854,7 @@ export default function SuperAdminReviewPage() {
             </div>
 
             <p style={{ margin: '0 0 12px', fontSize: '0.85rem', color: 'var(--text-primary)', lineHeight: 1.5 }}>
-              Are you sure you want to delete request <strong>{request.request_number}</strong> for <strong>{request.requester_name}</strong>?
+              Are you sure you want to delete this request for <strong>{request.requester_name}</strong>?
             </p>
 
             <div

@@ -3,6 +3,7 @@ import { useSearchParams, useNavigate, Link } from 'react-router-dom';
 import { deliveryService } from '../services/workflowService';
 import { documentService } from '../services/templateService';
 import { useAuth } from '../hooks/useAuth';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 import './WorkflowResult.css';
 
 /**
@@ -52,22 +53,37 @@ export default function WorkflowResultPage() {
 
     Promise.all([
       deliveryService.listDeliveries(docId),
-      documentService.viewUrl(docId).catch(() => null), // non-fatal
+      documentService.viewUrl(docId)
+        .then(url => ({ ok: true, url }))
+        .catch(err => ({ ok: false, message: err?.message || 'Could not load the document PDF.' })),
     ])
-      .then(([deliveryRes, blobUrl]) => {
-        if (cancelled) return;
+      .then(([deliveryRes, pdfRes]) => {
+        if (cancelled) {
+          if (pdfRes?.ok && pdfRes.url) URL.revokeObjectURL(pdfRes.url);
+          return;
+        }
 
         const rows = deliveryRes.data || [];
         // Find the most recent delivery with workflow activity
         const best =
-          rows.find(r => r.workflow_completed_at || r.workflow_user_signed_at || r.workflow_acknowledged_at) ||
+          rows.find(r =>
+            r.workflow_completed_at ||
+            r.workflow_user_signed_at ||
+            r.workflow_acknowledged_at ||
+            r.workflow_response ||
+            r.ownership_status === 'CONFIRMED'
+          ) ||
           rows[0] ||
           null;
         setDelivery(best);
 
-        if (blobUrl) {
-          setPdfUrl(blobUrl);
-          pdfBlobRef.current = blobUrl;
+        if (pdfRes?.ok && pdfRes.url) {
+          if (pdfBlobRef.current) URL.revokeObjectURL(pdfBlobRef.current);
+          setPdfUrl(pdfRes.url);
+          pdfBlobRef.current = pdfRes.url;
+          setPdfError(null);
+        } else {
+          setPdfError(pdfRes?.message || 'Could not load the document PDF.');
         }
       })
       .catch(err => {
@@ -83,34 +99,38 @@ export default function WorkflowResultPage() {
     };
   }, [docId]);
 
-  // ── Load PDF separately if it wasn't already resolved above ─────────────
-  useEffect(() => {
-    if (pdfUrl || pdfLoading || !docId) return;
-    let cancelled = false;
+  const handleRetryPdf = async () => {
+    if (!docId || pdfLoading) return;
     setPdfLoading(true);
-    documentService.viewUrl(docId)
-      .then(url => {
-        if (cancelled) { URL.revokeObjectURL(url); return; }
-        if (pdfBlobRef.current) URL.revokeObjectURL(pdfBlobRef.current);
-        pdfBlobRef.current = url;
-        setPdfUrl(url);
-      })
-      .catch(err => { if (!cancelled) setPdfError(err.message || 'Could not load the document.'); })
-      .finally(() => { if (!cancelled) setPdfLoading(false); });
-    return () => {
-      cancelled = true;
-      if (pdfBlobRef.current) { URL.revokeObjectURL(pdfBlobRef.current); pdfBlobRef.current = null; }
-    };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docId]);
+    setPdfError(null);
+    try {
+      const url = await documentService.viewUrl(docId);
+      if (pdfBlobRef.current) URL.revokeObjectURL(pdfBlobRef.current);
+      pdfBlobRef.current = url;
+      setPdfUrl(url);
+    } catch (err) {
+      setPdfError(err?.message || 'Could not load the document PDF.');
+    } finally {
+      setPdfLoading(false);
+    }
+  };
 
-  const fmt = (iso) => iso ? new Date(iso).toLocaleString() : '—';
+  const fmt = (iso) => iso ? formatEthiopianDateTime(iso) : '—';
 
-  const wf  = delivery || {};
+  const wf = delivery || {};
   const sig = (() => {
-    try { return wf.workflow_signature_data ? JSON.parse(wf.workflow_signature_data) : null; }
+    if (!wf.workflow_signature_data) return null;
+    if (typeof wf.workflow_signature_data === 'object') return wf.workflow_signature_data;
+    try { return JSON.parse(wf.workflow_signature_data); }
     catch { return null; }
   })();
+  const sigName = sig?.recipientName || sig?.signatureText || wf.recipient_name || '';
+  const sigPhoto = sig?.signaturePhoto || null;
+  const sigAt = sig?.signedAt || wf.workflow_user_signed_at || null;
+  const ownBadgeClass =
+    wf.ownership_status === 'CONFIRMED' ? 'wfr-status-pill--green'
+    : wf.ownership_status === 'REJECTED' ? 'wfr-status-pill--red'
+    : 'wfr-status-pill--amber';
 
   // ── Error / loading states ───────────────────────────────────────────────
   if (loading) {
@@ -136,7 +156,7 @@ export default function WorkflowResultPage() {
           <h2>Could not load submission</h2>
           <p>{error || 'No workflow submission found for this document.'}</p>
           <button type="button" className="wfr-btn-primary" onClick={() => navigate('/document-tracking')}>
-            Back to Document Tracking
+            Back
           </button>
         </div>
       </div>
@@ -156,14 +176,14 @@ export default function WorkflowResultPage() {
             type="button"
             className="wfr-back-btn"
             onClick={() => navigate(`/document-tracking?doc=${encodeURIComponent(docId)}`)}
-            aria-label="Back to Document Tracking"
+            aria-label="Back"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"
               strokeLinejoin="round" aria-hidden="true">
               <polyline points="15 18 9 12 15 6"/>
             </svg>
-            Document Tracking
+            Back
           </button>
 
           <div className="wfr-page-title-block">
@@ -176,14 +196,125 @@ export default function WorkflowResultPage() {
               </svg>
               Workflow Completed
             </span>
-            <h1 className="wfr-page-title">Final Document</h1>
+            <h1 className="wfr-page-title">Recipient Submission &amp; Final Document</h1>
           </div>
         </div>
       </div>
 
-      {/* Content: display only the final document, highly visible */}
-      <div className="wfr-content wfr-content--doc-only">
-        {/* Document PDF */}
+      {/* Content: two-column layout showing all entered submission data + full PDF */}
+      <div className="wfr-content">
+        {/* Left column: Entered workflow data & timeline */}
+        <div className="wfr-info-col">
+          {/* Recipient & Delivery Details */}
+          <section className="wfr-card">
+            <h2 className="wfr-card-title">Recipient &amp; Delivery</h2>
+            <div className="wfr-field-grid">
+              <div className="wfr-field">
+                <span className="wfr-field-label">Recipient</span>
+                <span className="wfr-field-value wfr-field-value--large">
+                  {wf.recipient_name || wf.recipient_email || '—'}
+                </span>
+                {wf.recipient_name && wf.recipient_email && (
+                  <span className="wfr-field-value">{wf.recipient_email}</span>
+                )}
+              </div>
+              <div className="wfr-field">
+                <span className="wfr-field-label">Ownership Status</span>
+                <span className={`wfr-status-pill ${ownBadgeClass}`}>
+                  {wf.ownership_status || 'PENDING'}
+                </span>
+              </div>
+              <div className="wfr-field">
+                <span className="wfr-field-label">Download Status</span>
+                <span className={`wfr-status-pill ${wf.downloaded_at ? 'wfr-status-pill--green' : 'wfr-status-pill--amber'}`}>
+                  {wf.downloaded_at ? `Downloaded (${fmt(wf.downloaded_at)})` : 'Not Yet Downloaded'}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {/* Written Response */}
+          {wf.workflow_response && (
+            <section className="wfr-card wfr-card--accent">
+              <h2 className="wfr-card-title">Recipient Response</h2>
+              <blockquote className="wfr-response-text">
+                “{wf.workflow_response}”
+              </blockquote>
+            </section>
+          )}
+
+          {/* Submitted Signature */}
+          {(wf.workflow_user_signed_at || sig) && (
+            <section className="wfr-card wfr-card--green">
+              <h2 className="wfr-card-title">Recipient Signature</h2>
+              <div className="wfr-sig-box">
+                <div className="wfr-sig-inner">
+                  <div>
+                    <p className="wfr-sig-sublabel">Signed Name</p>
+                    <p className="wfr-sig-signer">{sigName || '—'}</p>
+                    {sig?.signatureText && (
+                      <p className="wfr-sig-cursive">{sig.signatureText}</p>
+                    )}
+                    <p className="wfr-sig-meta">Signed at {fmt(sigAt)}</p>
+                  </div>
+                  {sigPhoto && (
+                    <img
+                      src={sigPhoto}
+                      alt="Recipient signature"
+                      className="wfr-sig-img"
+                    />
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* Acknowledgement */}
+          {wf.workflow_acknowledged_at && (
+            <section className="wfr-card wfr-card--green">
+              <h2 className="wfr-card-title">Acknowledgement</h2>
+              <div className="wfr-ack-banner">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none"
+                  stroke="var(--success-text)" strokeWidth="2.2" strokeLinecap="round"
+                  strokeLinejoin="round" aria-hidden="true">
+                  <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
+                  <polyline points="22 4 12 14.01 9 11.01"/>
+                </svg>
+                <div>
+                  <p className="wfr-ack-title">Document Acknowledged</p>
+                  <p className="wfr-ack-time">{fmt(wf.workflow_acknowledged_at)}</p>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* Workflow Timeline */}
+          <section className="wfr-card">
+            <h2 className="wfr-card-title">Activity Timeline</h2>
+            <div className="wfr-timeline">
+              {[
+                { label: 'Delivery Sent', time: wf.sent_at },
+                { label: 'Link Opened', time: wf.opened_at },
+                { label: 'OTP Verified', time: wf.otp_verified_at },
+                { label: 'Ownership Confirmed', time: wf.ownership_confirmed_at },
+                { label: 'Acknowledged', time: wf.workflow_acknowledged_at },
+                { label: 'Signed by Recipient', time: wf.workflow_user_signed_at },
+                { label: 'Downloaded Final PDF', time: wf.downloaded_at },
+                { label: 'Workflow Completed', time: wf.workflow_completed_at },
+              ].map((step) => (
+                <div key={step.label} className="wfr-timeline-item">
+                  <span className={`wfr-timeline-dot ${step.time ? 'wfr-timeline-dot--done' : ''}`} />
+                  <div>
+                    <span className="wfr-timeline-label">{step.label}</span>
+                    <span className="wfr-timeline-time">{fmt(step.time)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        {/* Right column: Document PDF */}
         <div className="wfr-pdf-col">
           <section className="wfr-card wfr-pdf-card">
             <div className="wfr-pdf-header">
@@ -195,26 +326,45 @@ export default function WorkflowResultPage() {
               </svg>
               <span className="wfr-pdf-title">Submitted Document</span>
               {pdfUrl && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await documentService.download(docId);
-                    } catch (err) {
-                      console.error('Download error:', err);
-                    }
-                  }}
-                  className="wfr-pdf-download-btn"
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-                    stroke="currentColor" strokeWidth="2" strokeLinecap="round"
-                    strokeLinejoin="round" aria-hidden="true">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                    <polyline points="7 10 12 15 17 10"/>
-                    <line x1="12" y1="15" x2="12" y2="3"/>
-                  </svg>
-                  Download
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const newTab = window.open('', '_blank');
+                      try {
+                        const url = await documentService.getDirectViewUrl(docId);
+                        if (newTab && !newTab.closed) newTab.location.href = url;
+                        else window.open(url, '_blank');
+                      } catch (err) {
+                        if (newTab && !newTab.closed) newTab.close();
+                        console.error('Open document error:', err);
+                      }
+                    }}
+                    className="wfr-pdf-download-btn"
+                  >
+                    Open document
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await documentService.download(docId);
+                      } catch (err) {
+                        console.error('Download error:', err);
+                      }
+                    }}
+                    className="wfr-pdf-download-btn"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                      stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+                      strokeLinejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                      <polyline points="7 10 12 15 17 10"/>
+                      <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    Download PDF
+                  </button>
+                </div>
               )}
             </div>
             <div className="wfr-pdf-body">
@@ -224,25 +374,20 @@ export default function WorkflowResultPage() {
                   <p>Loading document…</p>
                 </div>
               )}
-              {pdfError && (
+              {pdfError && !pdfLoading && (
                 <div className="wfr-pdf-placeholder">
                   <p style={{ color: 'var(--error-text)' }}>{pdfError}</p>
+                  <button type="button" className="wfr-btn-primary" onClick={handleRetryPdf}>
+                    Retry Loading PDF
+                  </button>
                 </div>
               )}
               {pdfUrl && !pdfLoading && (
-                <object
-                  data={pdfUrl}
-                  type="application/pdf"
+                <iframe
+                  src={pdfUrl}
+                  title="Submitted document PDF"
                   className="wfr-pdf-embed"
-                  aria-label="Submitted document PDF"
-                >
-                  <div className="wfr-pdf-placeholder">
-                    <p>Your browser cannot display PDFs inline.</p>
-                    <a href={pdfUrl} download className="wfr-btn-primary" style={{ marginTop: 12, display: 'inline-block' }}>
-                      Download PDF
-                    </a>
-                  </div>
-                </object>
+                />
               )}
             </div>
           </section>

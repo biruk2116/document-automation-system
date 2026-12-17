@@ -6,6 +6,7 @@ import { documentRequestService } from '../services/documentRequestService';
 import WorkflowProgressTracker from '../components/common/WorkflowProgressTracker';
 import { resolveRecipientDeliveryStatus } from '../utils/recipientDeliveryStatus';
 import { connectAuthenticatedSse } from '../utils/sseClient';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 import {
   IconPlus,
   IconTimeline,
@@ -44,18 +45,7 @@ function getStatusBadge(stOrReq) {
 
 function formatDateTime(dtStr) {
   if (!dtStr) return '—';
-  try {
-    const d = new Date(dtStr);
-    return d.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return dtStr;
-  }
+  return formatEthiopianDateTime(dtStr);
 }
 
 export default function RecipientRequestsPage() {
@@ -240,7 +230,7 @@ export default function RecipientRequestsPage() {
       return;
     }
     if (!editEmployeeId.trim()) {
-      showToast('Please enter your Student/Employee ID.', 'error');
+      showToast('Please enter your ID.', 'error');
       return;
     }
     if (!editDescription.trim()) {
@@ -305,7 +295,7 @@ export default function RecipientRequestsPage() {
       return;
     }
     if (!requestEmployeeId.trim()) {
-      showToast('Please enter your Student/Employee ID.', 'error');
+      showToast('Please enter your ID.', 'error');
       return;
     }
     if (!requestDescription.trim()) {
@@ -438,8 +428,8 @@ export default function RecipientRequestsPage() {
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                Edit Request: {editItem.request_number}
+              <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                Edit Request
               </h3>
               <button
                 type="button"
@@ -498,18 +488,18 @@ export default function RecipientRequestsPage() {
                   style={{
                     display: 'block',
                     fontSize: '0.82rem',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     color: 'var(--text-primary)',
                     marginBottom: 6,
                   }}
                 >
-                  Student / Employee ID <span style={{ color: '#EF4444' }}>*</span>
+                  ID <span style={{ color: '#EF4444' }}>*</span>
                 </label>
                 <input
                   type="text"
                   value={editEmployeeId}
                   onChange={(e) => setEditEmployeeId(e.target.value)}
-                  placeholder="Enter your student or employee ID"
+                  placeholder="Enter your ID"
                   required
                   style={{
                     width: '100%',
@@ -627,7 +617,7 @@ export default function RecipientRequestsPage() {
                 <IconTrash size={18} strokeWidth={2} />
               </div>
               <div>
-                <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-primary)' }}>
                   Delete Document Request?
                 </h3>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
@@ -636,12 +626,9 @@ export default function RecipientRequestsPage() {
               </div>
             </div>
 
-            <p style={{ margin: '0 0 12px', fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-              Are you sure you want to delete request{' '}
-              <strong style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>
-                {deleteItem.request_number}
-              </strong>{' '}
-              for <strong>{deleteItem.document_type || deleteItem.template_name || 'Official Document'}</strong>?
+            <p style={{ margin: '0 0 12px', fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              Are you sure you want to delete your request for{' '}
+              <strong style={{ color: 'var(--text-primary)' }}>{deleteItem.document_type || deleteItem.template_name || 'Official Document'}</strong>?
             </p>
             <div
               style={{
@@ -721,11 +708,11 @@ export default function RecipientRequestsPage() {
               boxShadow: 'var(--shadow-overlay)',
             }}
           >
-            <h3 style={{ margin: '0 0 8px', fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-primary)' }}>
               Respond to Administrator
             </h3>
-            <p style={{ margin: '0 0 14px', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-              Request: <strong>{clarifyItem.request_number}</strong> — {clarifyItem.document_type}
+            <p style={{ margin: '0 0 14px', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+              {clarifyItem.document_type || clarifyItem.template_name || 'Document Request'}
             </p>
 
             {clarifyItem.clarification_message && (
@@ -831,11 +818,11 @@ export default function RecipientRequestsPage() {
               boxShadow: 'var(--shadow-overlay)',
             }}
           >
-            <h3 style={{ margin: '0 0 8px', fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-              Resubmit Request: {resubmitItem.request_number}
+            <h3 style={{ margin: '0 0 8px', fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+              Resubmit Request
             </h3>
-            <p style={{ margin: '0 0 14px', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-              Document: {resubmitItem.document_type} (ID: {resubmitItem.employee_id})
+            <p style={{ margin: '0 0 14px', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+              {resubmitItem.document_type || resubmitItem.template_name || 'Document Request'} (ID: {resubmitItem.employee_id})
             </p>
 
             <form onSubmit={handleConfirmResubmit}>
@@ -949,11 +936,11 @@ export default function RecipientRequestsPage() {
             }}
           >
             <IconArrowLeft size={14} strokeWidth={2.5} />
-            <span>Back to My Requests</span>
+            <span>Back</span>
           </button>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Live Delivery Status:</span>
+            <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Status:</span>
             {activeTrackingRequest && getStatusBadge(activeTrackingRequest)}
           </div>
         </div>
@@ -993,7 +980,7 @@ export default function RecipientRequestsPage() {
                 navigate('/my-requests');
               }}
             >
-              Return to My Requests
+              Back
             </button>
           </div>
         ) : (
@@ -1019,27 +1006,17 @@ export default function RecipientRequestsPage() {
                 }}
               >
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
-                    <span
-                      style={{
-                        fontFamily: 'monospace',
-                        fontWeight: 800,
-                        fontSize: '1.15rem',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      {activeTrackingRequest.request_number || `REQ-${activeTrackingRequest.id}`}
-                    </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
                     {getStatusBadge(activeTrackingRequest)}
                     {activeTrackingRequest.is_resubmitted && (
                       <span
                         style={{
-                          fontSize: '0.68rem',
-                          padding: '1px 6px',
-                          borderRadius: 4,
+                          fontSize: '0.72rem',
+                          padding: '2px 8px',
+                          borderRadius: 999,
                           background: '#FEF3C7',
                           color: '#B45309',
-                          fontWeight: 700,
+                          fontWeight: 600,
                         }}
                       >
                         Resubmitted
@@ -1048,9 +1025,9 @@ export default function RecipientRequestsPage() {
                   </div>
                   <h1
                     style={{
-                      margin: '4px 0 0',
-                      fontSize: '1.45rem',
-                      fontWeight: 800,
+                      margin: '2px 0 0',
+                      fontSize: '1.35rem',
+                      fontWeight: 700,
                       color: 'var(--text-primary)',
                       letterSpacing: '-0.02em',
                     }}
@@ -1197,80 +1174,54 @@ export default function RecipientRequestsPage() {
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                        gap: 12,
-                        fontSize: '0.82rem',
-                        background: 'var(--bg-tertiary)',
-                        padding: '14px 18px',
-                        borderRadius: 8,
-                        marginTop: 18,
-                        border: '1px solid var(--border-color)',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                        gap: 16,
+                        fontSize: '0.84rem',
+                        paddingTop: 14,
+                        marginTop: 16,
+                        borderTop: '1px solid var(--border-color)',
                       }}
                     >
                       <div>
-                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
                           Document Title
                         </span>
-                        <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.88rem' }}>
+                        <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                           {activeTrackingRequest.template_name || activeTrackingRequest.document_type || 'Official Document'}
-                        </span>
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                          Document Type
-                        </span>
-                        <span style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '0.86rem' }}>
-                          {activeTrackingRequest.template_category || activeTrackingRequest.document_type || 'Official Document'}
-                        </span>
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                          Document ID
-                        </span>
-                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#2563EB', fontSize: '0.86rem' }}>
-                          {activeTrackingRequest.doc_uuid || '—'}
                         </span>
                       </div>
                       {activeTrackingRequest.verification_code && (
                         <div>
-                          <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
                             Verification Code
                           </span>
-                          <span style={{ fontFamily: 'monospace', fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.86rem' }}>
+                          <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600, color: 'var(--text-primary)' }}>
                             {activeTrackingRequest.verification_code}
                           </span>
                         </div>
                       )}
                       <div>
-                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                          Authoritative Recipient
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
+                          Recipient
                         </span>
-                        <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.88rem' }}>
+                        <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                           {activeTrackingRequest.requester_name || user?.full_name || 'Authorized Recipient'}
                         </span>
                       </div>
                       <div>
-                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                          Student / Employee ID
+                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
+                          ID
                         </span>
-                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#2563EB', fontSize: '0.88rem' }}>
+                        <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600, color: 'var(--text-primary)' }}>
                           {activeTrackingRequest.employee_id || '—'}
-                        </span>
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                          Delivery Status
-                        </span>
-                        <span style={{ color: trackStatusInfo.color, fontWeight: 700, fontSize: '0.86rem' }}>
-                          {trackStatusInfo.label}
                         </span>
                       </div>
                       {trackStatusInfo.isDelivered && (
                         <div>
-                          <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                          <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
                             Delivery Date
                           </span>
-                          <span style={{ color: 'var(--text-primary)', fontWeight: 700, fontSize: '0.86rem' }}>
+                          <span style={{ color: 'var(--text-primary)', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
                             {formatDateTime(trackStatusInfo.deliveredAt)}
                           </span>
                         </div>
@@ -1425,8 +1376,8 @@ export default function RecipientRequestsPage() {
           <h1
             style={{
               margin: 0,
-              fontSize: '1.65rem',
-              fontWeight: 800,
+              fontSize: '1.5rem',
+              fontWeight: 700,
               color: 'var(--text-primary)',
               letterSpacing: '-0.02em',
             }}
@@ -1437,41 +1388,34 @@ export default function RecipientRequestsPage() {
             style={{
               margin: '4px 0 0',
               color: 'var(--text-secondary)',
-              fontSize: '0.88rem',
+              fontSize: '0.875rem',
             }}
           >
-            Track your requested official documents and live workflow stages in real time.
+            Submit document requests and follow their status.
           </p>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => setShowNewRequestForm((prev) => !prev)}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 16px',
-              fontSize: '0.84rem',
-              fontWeight: 600,
-              borderRadius: 6,
-            }}
-          >
-            {showNewRequestForm ? (
-              <>
-                <IconClose size={13} strokeWidth={2.5} />
-                <span>Close Form</span>
-              </>
-            ) : (
-              <>
-                <IconPlus size={13} strokeWidth={2.5} />
-                <span>New Request</span>
-              </>
-            )}
-          </button>
-        </div>
+        {!showNewRequestForm && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => setShowNewRequestForm(true)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '8px 16px',
+                fontSize: '0.84rem',
+                fontWeight: 600,
+                borderRadius: 6,
+              }}
+            >
+              <IconPlus size={13} strokeWidth={2.5} />
+              <span>New Request</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ======================================================== */}
@@ -1562,12 +1506,12 @@ export default function RecipientRequestsPage() {
                   style={{
                     display: 'block',
                     fontSize: '0.82rem',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     color: 'var(--text-primary)',
                     marginBottom: 6,
                   }}
                 >
-                  Student / Employee ID <span style={{ color: '#EF4444' }}>*</span>
+                  ID <span style={{ color: '#EF4444' }}>*</span>
                 </label>
                 <input
                   type="text"
@@ -1577,13 +1521,13 @@ export default function RecipientRequestsPage() {
                   required
                   style={{
                     width: '100%',
-                    padding: '8px 12px',
+                    padding: '9px 12px',
                     borderRadius: 6,
                     border: '1px solid var(--border-color)',
                     background: 'var(--bg-primary)',
                     color: 'var(--text-primary)',
                     fontSize: '0.88rem',
-                    fontFamily: 'monospace',
+                    fontVariantNumeric: 'tabular-nums',
                     boxSizing: 'border-box',
                   }}
                 />
@@ -1791,17 +1735,8 @@ export default function RecipientRequestsPage() {
                 key={r.id}
                 style={{
                   background: 'var(--bg-secondary)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 10,
-                  padding: '16px 20px',
-                  boxShadow: 'var(--shadow-sm)',
-                  borderLeft: isRejected
-                    ? '4px solid #EF4444'
-                    : isDelivered
-                    ? '4px solid #059669'
-                    : isActionRequired
-                    ? '4px solid #EC4899'
-                    : '4px solid var(--primary)',
+                  borderRadius: 8,
+                  padding: '18px 20px',
                 }}
               >
                 {/* Request Header Row */}
@@ -1809,78 +1744,43 @@ export default function RecipientRequestsPage() {
                   style={{
                     display: 'flex',
                     justifyContent: 'space-between',
-                    alignItems: 'flex-start',
+                    alignItems: 'center',
                     flexWrap: 'wrap',
                     gap: 12,
-                    marginBottom: 12,
+                    marginBottom: 14,
                   }}
                 >
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span
-                        style={{
-                          fontSize: '0.98rem',
-                          fontWeight: 800,
-                          color: 'var(--text-primary)',
-                          fontFamily: 'monospace',
-                        }}
-                      >
-                        {r.request_number}
-                      </span>
-                      {getStatusBadge(r)}
-                      {r.is_resubmitted && (
-                        <span
-                          style={{
-                            fontSize: '0.68rem',
-                            padding: '1px 6px',
-                            borderRadius: 4,
-                            background: '#FEF3C7',
-                            color: '#B45309',
-                            fontWeight: 700,
-                          }}
-                        >
-                          Resubmitted
-                        </span>
-                      )}
-                    </div>
-                    <div
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <h3
                       style={{
-                        fontSize: '0.92rem',
-                        fontWeight: 700,
+                        margin: 0,
+                        fontSize: '1rem',
+                        fontWeight: 600,
                         color: 'var(--text-primary)',
-                        marginTop: 4,
+                        letterSpacing: '-0.01em',
                       }}
                     >
                       {r.document_type || r.template_name || 'Official Document'}
-                    </div>
+                    </h3>
+                    {getStatusBadge(r)}
+                    {r.is_resubmitted && (
+                      <span
+                        style={{
+                          fontSize: '0.72rem',
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: '#FEF3C7',
+                          color: '#B45309',
+                          fontWeight: 600,
+                        }}
+                      >
+                        Resubmitted
+                      </span>
+                    )}
                   </div>
 
                   {/* Top Right Actions */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    {/* Track Request Full-Page trigger */}
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => {
-                        setTrackRequestId(r.id);
-                        navigate(`/my-requests/${r.id}`);
-                      }}
-                      style={{
-                        padding: '5px 12px',
-                        fontSize: '0.8rem',
-                        fontWeight: 600,
-                        background: 'var(--bg-primary)',
-                        color: 'var(--text-primary)',
-                        borderColor: 'var(--border-color)',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                      }}
-                    >
-                      <IconTimeline size={13} strokeWidth={2} />
-                      <span>Track Progress</span>
-                    </button>
-
                     {/* Edit Submitted Request (Protected: only Submitted/Pending) */}
                     {['Submitted', 'Pending'].includes(r.status) && (
                       <button
@@ -2010,88 +1910,50 @@ export default function RecipientRequestsPage() {
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                    gap: 12,
-                    fontSize: '0.82rem',
-                    background: 'var(--bg-tertiary)',
-                    padding: '10px 14px',
-                    borderRadius: 6,
-                    marginBottom: 14,
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                    gap: 14,
+                    fontSize: '0.84rem',
+                    padding: '4px 0 10px',
+                    marginBottom: 8,
                   }}
                 >
                   <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
                       Document Title
                     </span>
-                    <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
-                      {r.template_name || r.document_type || 'Official Document'}
-                    </span>
-                  </div>
-
-                  <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
-                      Document Type
-                    </span>
                     <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                      {r.template_category || r.document_type || 'Official Document'}
-                    </span>
-                  </div>
-
-                  <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
-                      Document ID
-                    </span>
-                    <span style={{ fontWeight: 700, fontFamily: 'monospace', color: '#2563EB' }}>
-                      {r.doc_uuid || '—'}
+                      {r.template_name || r.document_type || 'Official Document'}
                     </span>
                   </div>
 
                   {r.verification_code && (
                     <div>
-                      <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                      <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
                         Verification Code
                       </span>
-                      <span style={{ fontWeight: 700, fontFamily: 'monospace', color: 'var(--text-primary)' }}>
+                      <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums', color: 'var(--text-primary)' }}>
                         {r.verification_code}
                       </span>
                     </div>
                   )}
 
-                  <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
-                      Delivery Status
-                    </span>
-                    <span style={{ color: statusInfo.color, fontWeight: 700 }}>
-                      {statusInfo.label}
-                    </span>
-                  </div>
-
                   {isDelivered && (
                     <div>
-                      <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
+                      <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
                         Delivery Date
                       </span>
-                      <span style={{ color: 'var(--text-primary)', fontWeight: 700 }}>
+                      <span style={{ color: 'var(--text-primary)', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
                         {formatDateTime(statusInfo.deliveredAt)}
                       </span>
                     </div>
                   )}
 
                   <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
-                      Student/Employee ID
+                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.75rem', fontWeight: 500, marginBottom: 2 }}>
+                      ID
                     </span>
-                    <span style={{ fontWeight: 700, fontFamily: 'monospace', color: 'var(--text-primary)' }}>
-                      {r.employee_id || '-'}
-                    </span>
-                  </div>
-
-                  <div>
-                    <span style={{ color: 'var(--text-secondary)', display: 'block', fontSize: '0.74rem' }}>
-                      Submission Date
-                    </span>
-                    <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
-                      {formatDateTime(r.created_at)}
+                    <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums', color: 'var(--text-primary)' }}>
+                      {r.employee_id || '—'}
                     </span>
                   </div>
                 </div>
