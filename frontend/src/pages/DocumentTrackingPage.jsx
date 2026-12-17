@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { documentService } from '../services/templateService';
+import { documentService, resolveDirectDocUrl } from '../services/templateService';
 import { deliveryService, signatureService, auditService } from '../services/workflowService';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import ApproverSelectModal from '../components/common/ApproverSelectModal';
 import SecureDeliveryModal from '../components/common/SecureDeliveryModal';
 import { ROLES } from '../utils/roles';
+import { formatEthiopianDateTime } from '../utils/ethiopianTime';
 import './DocumentTracking.css';
 
 const ADMIN_ROLES = [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN];
@@ -123,45 +124,20 @@ export default function DocumentTrackingPage() {
   const [ownershipRejectionBanner, setOwnershipRejectionBanner] = useState(null);
 
   const handleOpenViewer = async (doc) => {
-    // Open a new tab synchronously on click to prevent popup blockers
-    const newTab = window.open('', '_blank');
-    if (newTab) {
-      try {
-        newTab.document.write(`
-          <!DOCTYPE html>
-          <html>
-            <head>
-              <title>${doc.template_name || 'Document'} - ${doc.doc_uuid || ''}</title>
-              <style>
-                html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #525659; }
-                iframe { width: 100%; height: 100%; border: none; display: block; }
-              </style>
-            </head>
-            <body>
-              <iframe id="pdfFrame" src="about:blank"></iframe>
-            </body>
-          </html>
-        `);
-        newTab.document.close();
-      } catch {
-        /* cross-origin fallback */
-      }
+    // Open directly at the signed PDF HTTP URL (no about:blank / iframe / blob wrapper)
+    // so Edge's native PDF viewer shows the friendly filename (e.g. Employee_Contract_...pdf)
+    // at the top alongside the signature bar and Signature properties panel.
+    if (doc?.view_url) {
+      window.open(resolveDirectDocUrl(doc.view_url), '_blank', 'noopener');
+      return;
     }
+    const newTab = window.open('', '_blank');
     try {
-      const url = await documentService.viewUrl(doc.id);
+      const url = await documentService.getDirectViewUrl(doc.id);
       if (newTab && !newTab.closed) {
-        try {
-          const frame = newTab.document.getElementById('pdfFrame');
-          if (frame) {
-            frame.src = url;
-          } else {
-            newTab.location.href = url;
-          }
-        } catch {
-          newTab.location.href = url;
-        }
+        newTab.location.replace(url);
       } else {
-        window.open(url, '_blank');
+        window.open(url, '_blank', 'noopener');
       }
     } catch (err) {
       if (newTab && !newTab.closed) newTab.close();
@@ -554,8 +530,8 @@ function DocumentCard({
   const wasHandDelivered = doc.status === 'delivered' && !doc.delivered_to;
   const showDeliveryButtons = !isDeleted && isSignedOrDelivered;
 
-  const isOwner = doc.generated_by === user?.id;
-  const isAssignedApprover = doc.status === 'pending' && doc.approver_id === user?.id;
+  const isOwner = Number(doc.generated_by) === Number(user?.id);
+  const isAssignedApprover = doc.status === 'pending' && Number(doc.approver_id) === Number(user?.id);
   const canDelete = !isDeleted && (isOwner || isAdmin || isAssignedApprover);
 
   const handleView = () => {
@@ -613,13 +589,17 @@ function DocumentCard({
       ref={cardRef}
       className={`doc-card${highlighted ? ' doc-card-highlighted' : ''}${isDeleted ? ' doc-card-deleted' : ''}`}
     >
+      {/* Centered Minimized Status Badge at Top */}
+      <div className="doc-card-status-center">
+        <DocBadge status={effectiveStatus(doc)} />
+      </div>
+
       {/* Card Header Row */}
       <div className="doc-card-header-row">
         <div className="doc-card-title-group">
           <h3 className="doc-card-template-name">{doc.template_name || 'Document'}</h3>
           <span className="doc-card-code">{doc.doc_uuid}</span>
         </div>
-        <DocBadge status={effectiveStatus(doc)} />
       </div>
 
       {/* Card Body Metadata */}
@@ -634,7 +614,7 @@ function DocumentCard({
         <div className="doc-card-body-meta-row">
           <span className="doc-card-body-label">Submission Date:</span>
           <span className="doc-card-body-value">
-            {new Date(doc.generated_at).toLocaleString()}
+            {formatEthiopianDateTime(doc.generated_at)}
           </span>
         </div>
 
@@ -642,9 +622,7 @@ function DocumentCard({
           <div className="doc-card-body-meta-row">
             <span className="doc-card-body-label">Delivered Time:</span>
             <span className="doc-card-body-value">
-              {doc.delivered_at
-                ? new Date(doc.delivered_at).toLocaleString()
-                : new Date(doc.generated_at).toLocaleString()}
+              {formatEthiopianDateTime(doc.delivered_at || doc.generated_at)}
             </span>
           </div>
         )}
@@ -660,9 +638,7 @@ function DocumentCard({
           <div className="doc-card-body-meta-row">
             <span className="doc-card-body-label">Approval Date:</span>
             <span className="doc-card-body-value">
-              {doc.finalized_at || doc.approved_at
-                ? new Date(doc.finalized_at || doc.approved_at).toLocaleString()
-                : new Date(doc.generated_at).toLocaleString()}
+              {formatEthiopianDateTime(doc.finalized_at || doc.approved_at || doc.generated_at)}
             </span>
           </div>
         )}
