@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const forge = require('node-forge');
 const { pool } = require('../config/db');
@@ -5,6 +7,54 @@ const { recordAudit } = require('./auditLog');
 
 const KEY_SALT = 'das_approver_p12_salt_v1';
 const DAS_ROOT_CA_NAME = 'DAS_ORG_ROOT_CA';
+const DAS_ROOT_CA_FILE_PATH = path.resolve(path.join(__dirname, '..', '..', 'storage', 'das-root-ca.crt'));
+
+function ensureRootCaCrtFileOnDisk(certPem) {
+  try {
+    if (!certPem || typeof certPem !== 'string') return;
+    if (!fs.existsSync(DAS_ROOT_CA_FILE_PATH)) {
+      const dir = path.dirname(DAS_ROOT_CA_FILE_PATH);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(DAS_ROOT_CA_FILE_PATH, certPem, 'utf8');
+      console.log(`[approverCert] Persisted Root CA certificate to ${DAS_ROOT_CA_FILE_PATH}`);
+    }
+  } catch (err) {
+    console.warn(`[approverCert] Could not write Root CA file ${DAS_ROOT_CA_FILE_PATH}:`, err.message);
+  }
+}
+
+function verifyCertAgainstRootCaFile(signerCert, rootCaPath = DAS_ROOT_CA_FILE_PATH) {
+  if (!signerCert) {
+    return { chainOk: false, rootCaPath, reason: 'Missing signer certificate.' };
+  }
+  if (!fs.existsSync(rootCaPath)) {
+    return { chainOk: false, rootCaPath, reason: `Root CA file not found at ${rootCaPath}` };
+  }
+  try {
+    const pem = fs.readFileSync(rootCaPath, 'utf8');
+    const rootCert = forge.pki.certificateFromPem(pem);
+    const bc = rootCert.getExtension ? rootCert.getExtension('basicConstraints') : null;
+    const ku = rootCert.getExtension ? rootCert.getExtension('keyUsage') : null;
+    if (!bc?.cA || (ku && !ku.keyCertSign)) {
+      return { chainOk: false, rootCaPath, reason: 'Root CA file does not have CA basicConstraints / keyCertSign.' };
+    }
+    if (!rootCert.verify(rootCert)) {
+      return { chainOk: false, rootCaPath, reason: 'Root CA file failed self-signature verification.' };
+    }
+    const chainOk = Boolean(rootCert.verify(signerCert));
+    const rootFp = getCertDerSha256(rootCert);
+    return {
+      chainOk,
+      rootCaPath,
+      rootSerialNumber: rootCert.serialNumber,
+      rootSubjectDn: formatSubjectDn(rootCert),
+      rootFingerprintSha256: rootFp,
+      reason: chainOk ? 'Chain verified against DAS Root CA file.' : 'Signer certificate is not signed by the installed DAS Root CA file.',
+    };
+  } catch (err) {
+    return { chainOk: false, rootCaPath, reason: `Root CA file check failed: ${err.message}` };
+  }
+}
 
 function deriveAesKey(rawSecret) {
   return crypto.scryptSync(rawSecret, KEY_SALT, 32);
@@ -107,40 +157,52 @@ async function getOrCreateDasRootCa() {
 
     if (rows.length > 0) {
       const caRow = rows[0];
-      if (new Date(caRow.valid_to) > now) {
-        try {
-          const decryptedPayload = decryptData(caRow.encrypted_p12, caRow.p12_iv, caRow.p12_auth_tag);
-          const { p12Base64, passphrase } = JSON.parse(decryptedPayload);
-          const p12Buffer = Buffer.from(p12Base64, 'base64');
-          const p12Asn1 = forge.asn1.fromDer(p12Buffer.toString('binary'));
-          const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, passphrase);
+      if (new Date(caRow.valid_to) <= now) {
+        throw new Error(
+          `Existing active DAS Root CA (serial ${caRow.serial_number}) expired at ${caRow.valid_to}. Manual CA renewal is required; refusing to silently replace trusted Root CA.`
+        );
+      }
+      try {
+        const decryptedPayload = decryptData(caRow.encrypted_p12, caRow.p12_iv, caRow.p12_auth_tag);
+        const { p12Base64, passphrase } = JSON.parse(decryptedPayload);
+        const p12Buffer = Buffer.from(p12Base64, 'base64');
+        const p12Asn1 = forge.asn1.fromDer(p12Buffer.toString('binary'));
+        const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, passphrase);
 
-          const certBag = p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag]?.[0];
-          const keyBag = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0];
+        const certBag = p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag]?.[0];
+        const keyBag = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0];
 
-          if (certBag?.cert && keyBag?.key && certBag.cert.verify(certBag.cert)) {
-            cachedRootCa = {
-              id: caRow.id,
-              caName: caRow.ca_name,
-              cert: certBag.cert,
-              privateKey: keyBag.key,
-              certPem: caRow.certificate_pem,
-              serialNumber: caRow.serial_number,
-              subjectDn: caRow.subject_dn,
-              fingerprintSha256: caRow.fingerprint_sha256,
-              validFrom: caRow.valid_from,
-              validTo: caRow.valid_to,
-              p12Buffer,
-              passphrase,
-            };
-            return cachedRootCa;
-          }
-        } catch (err) {
-          console.warn('[approverCert] Existing DAS Root CA unreadable, regenerating:', err.message);
+        if (!certBag?.cert || !keyBag?.key || !certBag.cert.verify(certBag.cert)) {
+          throw new Error('Stored Root CA PKCS#12 payload failed cryptographic self-verification.');
         }
+
+        ensureRootCaCrtFileOnDisk(caRow.certificate_pem);
+
+        cachedRootCa = {
+          id: caRow.id,
+          caName: caRow.ca_name,
+          cert: certBag.cert,
+          privateKey: keyBag.key,
+          certPem: caRow.certificate_pem,
+          serialNumber: caRow.serial_number,
+          subjectDn: caRow.subject_dn,
+          fingerprintSha256: caRow.fingerprint_sha256,
+          validFrom: caRow.valid_from,
+          validTo: caRow.valid_to,
+          p12Buffer,
+          passphrase,
+        };
+        return cachedRootCa;
+      } catch (err) {
+        throw new Error(
+          `Existing DAS Root CA (serial ${caRow.serial_number}) is unreadable or failed verification (${err.message}). Refusing to regenerate a new Root CA so existing Windows/Adobe trust is preserved.`
+        );
       }
     }
   } catch (dbCheckErr) {
+    if (String(dbCheckErr.message || '').includes('Existing DAS Root CA') || String(dbCheckErr.message || '').includes('Existing active DAS Root CA')) {
+      throw dbCheckErr;
+    }
     console.warn('[approverCert] Root CA DB lookup warning:', dbCheckErr.message);
   }
 
@@ -234,6 +296,8 @@ async function getOrCreateDasRootCa() {
       validTo,
     ]
   );
+
+  ensureRootCaCrtFileOnDisk(caCertPem);
 
   cachedRootCa = {
     id: res[0]?.id || res.insertId,
@@ -790,6 +854,8 @@ async function generateSignedDasCrl() {
 }
 
 module.exports = {
+  DAS_ROOT_CA_FILE_PATH,
+  verifyCertAgainstRootCaFile,
   getOrCreateDasRootCa,
   getPublicRootCaInfo,
   generateApproverCertificate,
