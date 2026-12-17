@@ -97,6 +97,7 @@ app.use('/api/data-sources', dataSourceRoutes);
 // but never actually mounted, so every /api/external-db/* call was 404ing.
 app.use('/api/external-db', externalDbRoutes);
 app.use('/api/documents', documentRoutes);
+app.use('/documents', documentRoutes); // Direct alias for GET /documents/:id/view and /download
 app.use('/api/signatures', signatureRoutes);
 app.use('/api', deliveryRoutes); // POST /api/documents/:id/deliver, /secure-link, /secure-delivery, PATCH /hand-delivered, /revoke
 app.use('/api', auditRoutes);    // /api/audit-logs, /api/dashboard/kpis, /api/reports/monthly, /api/documents/search
