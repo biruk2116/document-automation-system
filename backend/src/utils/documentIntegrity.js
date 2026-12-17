@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const QRCode = require('qrcode');
+const { formatEthiopianDateTime } = require('./ethiopianCalendar');
 
 // Unambiguous uppercase alphanumeric alphabet (omits 0/O, 1/I/L for accurate visual copying)
 const VERIFICATION_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -61,7 +62,7 @@ async function generateUniqueVerificationCode(queryable) {
  */
 function isValidVerificationCodeFormat(code) {
   if (!code || typeof code !== 'string') return false;
-  return /^DAS-\d{4}-[A-Z0-9]{6,12}$/.test(code.trim().toUpperCase());
+  return /^(DAS-\d{4}-[A-Z0-9]{6,12}|DOC-\d{8}-[A-Z0-9]{4,12})$/.test(code.trim().toUpperCase());
 }
 
 /**
@@ -118,7 +119,7 @@ async function buildDeliveryVerificationQrHtml(verificationId, verifyBaseUrl) {
  *  - Selectable text: "Digitally approved by [Approver Name] | Verification Code: [Code]"
  *  - Existing DAS QR code encoding the public verification URL with the Verification Code
  */
-async function buildApprovalFooterWithQrHtml({ approverName, verificationCode, verifyBaseUrl }) {
+async function buildApprovalFooterWithQrHtml({ approverName, verificationCode, verifyBaseUrl, certificateSerial, signedAt }) {
   const esc = (s) =>
     String(s || '')
       .replace(/&/g, '&amp;')
@@ -128,14 +129,23 @@ async function buildApprovalFooterWithQrHtml({ approverName, verificationCode, v
   const cleanBase = String(verifyBaseUrl || 'http://localhost:5173').replace(/\/+$/, '');
   const verifyUrl = `${cleanBase}/verify/${encodeURIComponent(verificationCode)}`;
   const qrDataUrl = await QRCode.toDataURL(verifyUrl, { margin: 2, width: 200 });
+  const signedDateText = signedAt ? formatEthiopianDateTime(signedAt) : '';
 
   return `
     <div class="tamper-proof-footer" style="
       display:flex; align-items:center; justify-content:space-between;
       gap:12px; font-size:10px; color:#1e293b;
       margin-top:14px; border-top:1px solid #cbd5e1; padding-top:8px;">
-      <div style="flex:1; line-height:1.4; font-family:inherit;">
-        Digitally approved by <strong>${esc(approverName)}</strong> | Verification Code: <strong>${esc(verificationCode)}</strong>
+      <div style="flex:1; line-height:1.45; font-family:inherit;">
+        <div style="font-weight:700; color:#15803d; margin-bottom:2px;">
+          Digitally Signed &amp; Approved (RSA-2048 / SHA-256)
+        </div>
+        <div>
+          Digital Signature by <strong>${esc(approverName)}</strong>${signedDateText ? ` on <strong>${esc(signedDateText)}</strong>` : ''}
+        </div>
+        <div style="color:#475569;">
+          Verification Code: <strong>${esc(verificationCode)}</strong>${certificateSerial ? ` | Certificate Serial: <strong>${esc(certificateSerial)}</strong>` : ''}
+        </div>
       </div>
       <img src="${qrDataUrl}" alt="Verify Document QR" style="width:52px;height:52px;flex-shrink:0;display:block;" />
     </div>
