@@ -1,5 +1,10 @@
-const { Pool } = require('pg');
+const { Pool, types, defaults } = require('pg');
 require('dotenv').config();
+
+// Store and read PostgreSQL TIMESTAMP WITHOUT TIME ZONE (OID 1114) consistently as UTC instants
+// so local Windows dev and UTC production (Render) never drift by 3 hours before Ethiopia EAT formatting.
+defaults.parseInputDatesAsUTC = true;
+types.setTypeParser(1114, (str) => (str ? new Date(`${str.replace(' ', 'T')}Z`) : null));
 
 // PostgreSQL connection pool
 // Supports both DATABASE_URL (Neon/Render style) and individual params
