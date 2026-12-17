@@ -3,6 +3,7 @@ import { auditService } from '../../services/workflowService';
 import { useToast } from '../../hooks/useToast';
 import StatusBadge from './StatusBadge';
 import { describeAuditEvent, AUDIT_ACTIONS } from './auditActionMap';
+import { formatEthiopianDateTime } from '../../utils/ethiopianTime';
 
 const PAGE_SIZE = 15;
 
@@ -142,7 +143,7 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
                       <StatusBadge status={info.tone === 'green' ? 'signed' : info.tone === 'red' ? 'rejected' : info.tone === 'amber' ? 'pending' : 'delivered'} label={log.action} />
                     </div>
                     <div className="ar-timeline-meta">
-                      <b>{log.user_name || 'System'}</b>{log.user_role ? ` (${log.user_role.replace('_', ' ')})` : ''} · {new Date(log.timestamp).toLocaleString()}
+                      <b>{log.user_name || 'System'}</b>{log.user_role ? ` (${log.user_role.replace('_', ' ')})` : ''} · {formatEthiopianDateTime(log.timestamp)}
                     </div>
                   </div>
                 </div>
@@ -168,7 +169,7 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
                     const info = describeAuditEvent(log);
                     return (
                       <tr key={log.id}>
-                        <td className="ar-cell-muted">{new Date(log.timestamp).toLocaleString()}</td>
+                        <td className="ar-cell-muted">{formatEthiopianDateTime(log.timestamp)}</td>
                         <td>{log.user_name || '—'}</td>
                         <td className="ar-cell-muted" style={{ textTransform: 'capitalize' }}>{(log.user_role || '—').replace('_', ' ')}</td>
                         <td>{log.action}</td>
