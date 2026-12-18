@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { auditService } from '../../services/workflowService';
-import { documentService } from '../../services/templateService';
+import { documentService, resolveDirectDocUrl } from '../../services/templateService';
 import { useToast } from '../../hooks/useToast';
 import StatusBadge from './StatusBadge';
 import SignatureDetailsModal from '../common/SignatureDetailsModal';
@@ -62,15 +62,24 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
   };
 
   useEffect(() => {
-    auditService.getReportFilterOptions()
-      .then((res) => setOptions(res.data))
-      .catch((err) => showToast(err.message || 'Failed to load filter options.', 'error'));
+    const loadFilterOptions = () => {
+      auditService.getReportFilterOptions()
+        .then((res) => setOptions(res.data))
+        .catch((err) => showToast(err.message || 'Failed to load filter options.', 'error'));
+    };
+    loadFilterOptions();
     runSearch(filters);
     loadMonthlyPreview(month);
+    window.addEventListener('focus', loadFilterOptions);
+    return () => window.removeEventListener('focus', loadFilterOptions);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleFilterChange = (key, value) => setFilters((f) => ({ ...f, [key]: value }));
+  const handleFilterChange = (key, value) => {
+    const nextFilters = { ...filters, [key]: value };
+    setFilters(nextFilters);
+    runSearch(nextFilters);
+  };
 
   const handleSearch = (e) => {
     e.preventDefault();
@@ -100,10 +109,12 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
     }
   };
 
-  const handleView = async (docId) => {
+  const handleView = async (docOrId) => {
     try {
-      const url = await documentService.viewUrl(docId);
-      window.open(url, '_blank', 'noopener');
+      const directUrl = docOrId?.view_url
+        ? resolveDirectDocUrl(docOrId.view_url)
+        : await documentService.getDirectViewUrl(docOrId?.id || docOrId);
+      window.open(directUrl, '_blank', 'noopener');
     } catch (err) {
       showToast(err.message || 'Failed to open the document.', 'error');
     }
@@ -118,7 +129,7 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
         <div className="ar-field">
           <label htmlFor="ar-f-template">Template</label>
           <select id="ar-f-template" value={filters.template_name} onChange={(e) => handleFilterChange('template_name', e.target.value)}>
-            <option value="">All templates</option>
+            <option value="">Select template</option>
             {options.templates.map((t) => <option key={t.name} value={t.name}>{t.name}</option>)}
           </select>
         </div>
@@ -139,14 +150,14 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
         <div className="ar-field">
           <label htmlFor="ar-f-generator">Generator</label>
           <select id="ar-f-generator" value={filters.generated_by} onChange={(e) => handleFilterChange('generated_by', e.target.value)}>
-            <option value="">All generators</option>
+            <option value="">Select generator</option>
             {options.generators.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
           </select>
         </div>
         <div className="ar-field">
           <label htmlFor="ar-f-approver">Approver</label>
           <select id="ar-f-approver" value={filters.approver_id} onChange={(e) => handleFilterChange('approver_id', e.target.value)}>
-            <option value="">All approvers</option>
+            <option value="">Select approver</option>
             {options.approvers.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
           </select>
         </div>
@@ -207,7 +218,7 @@ export default function ReportsSearchTab({ onJumpToTimeline }) {
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 4 }}>
-                          <button type="button" className="ar-btn ar-btn-ghost ar-btn-sm" onClick={() => handleView(doc.id)}>View</button>
+                          <button type="button" className="ar-btn ar-btn-ghost ar-btn-sm" onClick={() => handleView(doc)}>View</button>
                           {['final', 'signed', 'delivered'].includes(doc.status) && (
                             <button type="button" className="ar-btn ar-btn-ghost ar-btn-sm" onClick={() => setSignatureModalDoc(doc)}>View Signatures</button>
                           )}
