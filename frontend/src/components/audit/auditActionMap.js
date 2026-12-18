@@ -28,7 +28,14 @@ export function describeAuditEvent(log) {
     case 'DOWNLOAD':
       return { stage: 'Downloaded', tone: 'blue' };
     case 'DELIVER':
+    case 'SECURE_DELIVER':
       return { stage: 'Delivered', tone: 'blue' };
+    case 'OTP_VERIFY':
+      return { stage: 'OTP Verified', tone: 'blue' };
+    case 'WORKFLOW_COMPLETE_NOTIFY':
+      return { stage: 'Workflow Completed', tone: 'green' };
+    case 'ACKNOWLEDGE_NOTIFY':
+      return { stage: 'Acknowledged', tone: 'green' };
     case 'VERIFY':
       return { stage: 'Verified', tone: details.result === 'authentic' ? 'green' : 'red' };
     case 'CRYPTO_SIGN':
@@ -42,6 +49,7 @@ export function describeAuditEvent(log) {
     case 'VIEW':
       return { stage: 'Viewed', tone: 'slate' };
     case 'DELETE_DOCUMENT':
+    case 'DELETE_DOCUMENT_REQUEST':
       return { stage: 'Deleted', tone: 'red' };
     default:
       return { stage: log.action, tone: 'slate' };
