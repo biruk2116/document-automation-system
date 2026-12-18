@@ -5,8 +5,6 @@ import StatusBadge from './StatusBadge';
 import { describeAuditEvent, AUDIT_ACTIONS } from './auditActionMap';
 import { formatEthiopianDateTime } from '../../utils/ethiopianTime';
 
-const PAGE_SIZE = 15;
-
 export default function AuditTrailTab({ initialDocQuery = '' }) {
   const { showToast } = useToast();
   const [docSearch, setDocSearch] = useState(initialDocQuery);
@@ -17,7 +15,6 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [page, setPage] = useState(1);
 
   const load = async () => {
     setLoading(true);
@@ -29,8 +26,7 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
       if (from) filters.from = from;
       if (to) filters.to = to;
       const res = await auditService.getAuditTrail(filters);
-      setLogs(res.data);
-      setPage(1);
+      setLogs(res.data || []);
     } catch (err) {
       setError(err.message || 'Failed to load the audit trail.');
       showToast(err.message || 'Failed to load the audit trail.', 'error');
@@ -53,9 +49,6 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
 
   const isTimelineView = Boolean(activeDocQuery);
   const timelineLogs = isTimelineView ? [...logs].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp)) : [];
-
-  const totalPages = Math.max(1, Math.ceil(logs.length / PAGE_SIZE));
-  const pagedLogs = logs.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
   return (
     <>
@@ -153,7 +146,7 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
         ) : (
           <>
             <div className="ar-table-wrap">
-              <table className="ar-table">
+              <table className="ar-table ar-table-audit">
                 <thead>
                   <tr>
                     <th>Timestamp</th>
@@ -165,7 +158,7 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {pagedLogs.map((log) => {
+                  {logs.map((log) => {
                     const info = describeAuditEvent(log);
                     return (
                       <tr key={log.id}>
@@ -182,11 +175,7 @@ export default function AuditTrailTab({ initialDocQuery = '' }) {
               </table>
             </div>
             <div className="ar-pagination">
-              <span>Showing {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, logs.length)} of {logs.length}</span>
-              <div className="ar-pagination-controls">
-                <button type="button" className="ar-btn ar-btn-secondary ar-btn-sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Previous</button>
-                <button type="button" className="ar-btn ar-btn-secondary ar-btn-sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>Next</button>
-              </div>
+              <span>Showing all {logs.length} log entries</span>
             </div>
           </>
         )}
