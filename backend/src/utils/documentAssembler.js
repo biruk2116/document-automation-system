@@ -119,8 +119,8 @@ function assembleDocumentHtml({
   }
 
   const cleanHeaderHtml = ensureAutoBidi(augmentInlineFonts(inlineStorageImages(stripEditorOnlyElements(headerHtml || ''))));
-  const cleanBodyHtml = ensureAutoBidi(augmentInlineFonts(inlineStorageImages(cleanBodyRaw)));
-  const cleanFooterHtml = ensureAutoBidi(augmentInlineFonts(inlineStorageImages(stripEditorOnlyElements(footerHtml || ''))));
+  const cleanBodyHtml = stripTrailingEmptyBlocks(ensureAutoBidi(augmentInlineFonts(inlineStorageImages(cleanBodyRaw))));
+  const cleanFooterHtml = stripTrailingEmptyBlocks(ensureAutoBidi(augmentInlineFonts(inlineStorageImages(stripEditorOnlyElements(footerHtml || '')))));
   
   // FR-017 color coding: DRAFT stays red (unapproved/in-progress), FINAL is green
   // (approved/complete) so the two are never visually confusable. Anything else
@@ -149,10 +149,10 @@ function assembleDocumentHtml({
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Arabic:wght@400;500;600;700&family=Noto+Sans+Ethiopic:wght@400;500;600;700&family=Noto+Serif+Ethiopic:wght@400;700&family=Noto+Sans+SC:wght@400;500;700&family=Noto+Sans+TC:wght@400;500;700&family=Noto+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Amiri:wght@400;700&display=block');
 
-  /* Standard Microsoft Word-style A4 paper margins on all four sides */
+  /* Standard Word-style A4 paper margins (20mm sides matching editor width, compact 14mm/18mm vertical margins so 1-page templates never spill onto page 2) */
   @page {
     size: A4 ${normalizedOrientation};
-    margin: ${pageSpec.pagePaddingMm || 20}mm;
+    margin: 14mm ${pageSpec.pagePaddingMm || 20}mm 18mm ${pageSpec.pagePaddingMm || 20}mm;
   }
 
   *, *:before, *:after {
@@ -387,9 +387,9 @@ function assembleDocumentHtml({
     border: none !important;
   }
 
-  /* Header, Body, Footer Sections */
+  /* Header, Body, Footer Sections: flush vertically matching TemplateViewer & RichTextEditor */
   .doc-header {
-    margin-bottom: 12pt;
+    margin: 0;
     position: relative;
     z-index: 1;
   }
@@ -399,13 +399,17 @@ function assembleDocumentHtml({
     z-index: 1;
   }
   .doc-footer {
-    margin-top: 14pt;
+    margin: 0;
     position: relative;
     z-index: 1;
   }
-  /* Footer Metadata Section: strictly on final page only, avoids page break */
+  .doc-footer > *:last-child,
+  .doc-body > *:last-child {
+    margin-bottom: 0 !important;
+  }
+  /* Optional signature metadata block inside printable area */
   .doc-footer-meta {
-    margin-top: 14pt;
+    margin-top: 6pt;
     font-size: 8.5pt;
     color: #475569;
     position: relative;
@@ -413,13 +417,13 @@ function assembleDocumentHtml({
     page-break-inside: avoid;
     break-inside: avoid;
   }
-  /* Generated Date: directly above QR code on final page with small professional spacing */
+  /* Generated Date inside compact bottom-left corner footer */
   .doc-generated-date {
-    font-size: 8.5pt;
+    font-size: 6.5pt;
     font-style: italic !important;
     color: #475569;
-    margin: 8pt 0 4pt 0;
-    line-height: 1.4;
+    margin: 0;
+    line-height: 1.15;
     text-align: left;
     direction: ltr !important;
   }
@@ -431,14 +435,13 @@ function assembleDocumentHtml({
   }
   .qr-footer-row {
     display: flex;
-    align-items: flex-start;
+    align-items: flex-end;
     justify-content: space-between;
-    gap: 12px;
-    margin-top: 6pt;
-    border-top: 1px solid #e2e8f0;
-    padding-top: 6pt;
-    font-size: 8pt;
-    color: #64748b;
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    font-size: 7.5pt;
+    color: #475569;
     direction: ltr !important;
   }
   .qr-footer-left  { display: flex; align-items: center; gap: 6px; direction: ltr !important; }
@@ -520,17 +523,31 @@ function assembleDocumentHtml({
     <div class="doc-header" dir="auto">${cleanHeaderHtml}</div>
     <div class="doc-body" dir="auto">${cleanBodyHtml}</div>
     <div class="doc-footer" dir="auto">${cleanFooterHtml}</div>
-    <div class="doc-footer-meta">
-      ${signatureHtml || ''}
-      ${finalGeneratedDateHtml}
-      <div class="qr-footer-row">
-        <div class="qr-footer-left">${tamperProofFooterHtml || ''}</div>
-        <div class="qr-footer-right">${deliveryVerificationQrHtml || ''}</div>
-      </div>
-    </div>
+    ${signatureHtml ? `<div class="doc-footer-meta">${signatureHtml}</div>` : ''}
   </div>
+  <template id="das-corner-footer">
+    <div class="das-corner-strip">
+      <div class="das-corner-left">
+        ${tamperProofFooterHtml || ''}
+        ${finalGeneratedDateHtml}
+      </div>
+      ${deliveryVerificationQrHtml ? `<div class="das-corner-right">${deliveryVerificationQrHtml}</div>` : ''}
+    </div>
+  </template>
 </body>
 </html>`;
+}
+
+function stripTrailingEmptyBlocks(html) {
+  if (!html || typeof html !== 'string') return html || '';
+  let out = html.trim();
+  const trailingEmptyBlockRe = /(?:<(p|div)\b[^>]*>(?:\s|&nbsp;|<br\s*\/?>|<\/?(?:span|font|b|strong|i|em|u)\b[^>]*>)*<\/\1>|<br\s*\/?>)\s*$/i;
+  while (trailingEmptyBlockRe.test(out)) {
+    const candidate = out.replace(trailingEmptyBlockRe, '').trim();
+    if (candidate === out) break;
+    out = candidate;
+  }
+  return out;
 }
 
 function escapeHtml(str) {
