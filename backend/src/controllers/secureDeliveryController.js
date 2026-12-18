@@ -2631,8 +2631,7 @@ async function workflowSign(req, res) {
             }
           }
           if (!isFinalSealedDoc && !approverSigHtml && approverName) {
-            const timeStr = approverTs ? new Date(approverTs).toISOString() : new Date().toISOString();
-            approverSigHtml = `<p class="visual-signature" style="margin-top:10px;font-style:italic;"><em>Cryptographically Certified &amp; Approved by ${approverName} on ${timeStr}</em></p>`;
+            approverSigHtml = '';
           }
         } catch (sigErr) {
           console.warn('[workflowSign] signature lookup warning:', sigErr.message);
