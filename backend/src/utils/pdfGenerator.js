@@ -1,6 +1,7 @@
 const puppeteer = require('puppeteer');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const { PDFDocument } = require('pdf-lib');
 const pageSpec = require('../../../frontend/src/shared/documentPageSpec.json');
 
 /**
@@ -199,9 +200,25 @@ async function htmlToPdfBuffer(html, options = {}) {
     });
 
     /*
+     * Extract compact bottom-left corner footer (QR + Verification Code + date) if present.
+     * Rendered separately inside the bottom 20mm paper margin on the final page so it
+     * NEVER pushes a 1-page template to 2 pages or a 2-page template to 3 pages.
+     */
+    const cornerFooterPayload = await page.evaluate(() => {
+      const tpl = document.getElementById('das-corner-footer');
+      if (!tpl) return null;
+      const htmlStr = tpl.innerHTML ? tpl.innerHTML.trim() : '';
+      if (!htmlStr) return null;
+      const headStyles = Array.from(document.querySelectorAll('head style, head link[rel="stylesheet"]'))
+        .map((el) => el.outerHTML)
+        .join('\n');
+      return { html: htmlStr, headStyles };
+    });
+
+    /*
      * Generate formal Microsoft Word-style A4 PDF with sequential page numbering.
      */
-    const pdfBuffer = await page.pdf({
+    const rawPdf = await page.pdf({
       format: 'A4',
       landscape: isLandscape,
 
@@ -213,11 +230,12 @@ async function htmlToPdfBuffer(html, options = {}) {
       preferCSSPageSize: true,
 
       /*
-       * Standard 20mm margins on all four sides matching Word layout.
+       * 20mm horizontal margins matching editor/preview width, 14mm top / 18mm bottom
+       * so 1-page templates never overflow a trailing image or line onto page 2.
        */
       margin: {
-        top: '20mm',
-        bottom: '20mm',
+        top: '14mm',
+        bottom: '18mm',
         left: '20mm',
         right: '20mm',
       },
@@ -227,11 +245,111 @@ async function htmlToPdfBuffer(html, options = {}) {
        */
       displayHeaderFooter: true,
       headerTemplate: '<div></div>',
-      footerTemplate: '<div style="width: 100%; font-size: 9.5pt; font-family: \'Noto Sans\', Arial, sans-serif; color: #64748b; text-align: center; padding-bottom: 6mm; box-sizing: border-box;"><span class="pageNumber"></span></div>',
+      footerTemplate: '<div style="width: 100%; font-size: 9.5pt; font-family: \'Noto Sans\', Arial, sans-serif; color: #64748b; text-align: center; padding-bottom: 4mm; box-sizing: border-box;"><span class="pageNumber"></span></div>',
     });
 
-    // Guarantee output is a genuine Node.js Buffer (Puppeteer v22+ returns Uint8Array)
-    return Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
+    const mainPdfBuffer = Buffer.isBuffer(rawPdf) ? rawPdf : Buffer.from(rawPdf);
+
+    if (!cornerFooterPayload) {
+      return mainPdfBuffer;
+    }
+
+    // Render the compact bottom-left corner QR, verification link, code & date strip inside bottom margin
+    const cornerHtml = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+${cornerFooterPayload.headStyles}
+<style>
+  @page {
+    size: ${orientationSpec.widthMm}mm 14mm;
+    margin: 0;
+  }
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: ${orientationSpec.widthMm}mm;
+    height: 14mm;
+    background: transparent !important;
+    overflow: hidden;
+  }
+  .das-corner-strip {
+    width: 100%;
+    height: 14mm;
+    padding: 0 12mm;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    direction: ltr;
+    background: transparent !important;
+  }
+  .das-corner-left {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 1.5px;
+    max-width: 46%;
+  }
+  .das-corner-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    max-width: 40%;
+  }
+  .das-corner-strip .doc-generated-date {
+    font-size: 6.5pt !important;
+    font-style: italic !important;
+    color: #475569 !important;
+    margin: 0 !important;
+    line-height: 1.15 !important;
+  }
+  .das-corner-strip .tamper-proof-footer,
+  .das-corner-strip .delivery-verification-footer {
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+  }
+</style>
+</head>
+<body>${cornerFooterPayload.html}</body>
+</html>`;
+
+    await page.setContent(cornerHtml, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await page.evaluate(async () => {
+      if (document.fonts) await document.fonts.ready;
+    });
+    const rawCornerPdf = await page.pdf({
+      width: `${orientationSpec.widthMm}mm`,
+      height: '14mm',
+      printBackground: true,
+      omitBackground: true,
+      preferCSSPageSize: true,
+      margin: { top: 0, right: 0, bottom: 0, left: 0 },
+      displayHeaderFooter: false,
+    });
+
+    const pdfDoc = await PDFDocument.load(mainPdfBuffer);
+    const cornerDoc = await PDFDocument.load(rawCornerPdf);
+    const cornerPages = cornerDoc.getPages();
+    if (cornerPages.length > 0 && pdfDoc.getPageCount() > 0) {
+      const [embeddedCorner] = await pdfDoc.embedPages([cornerPages[0]]);
+      const pages = pdfDoc.getPages();
+      const targetIndices = pages.length > 1 ? [0, pages.length - 1] : [0];
+      for (const idx of targetIndices) {
+        const targetPage = pages[idx];
+        targetPage.drawPage(embeddedCorner, {
+          x: 0,
+          y: 6,
+          width: targetPage.getWidth(),
+          height: embeddedCorner.height,
+        });
+      }
+    }
+    const mergedBytes = await pdfDoc.save({ useObjectStreams: false });
+    return Buffer.from(mergedBytes);
   } catch (error) {
     console.error(
       '[pdfGenerator] PDF generation error:',
