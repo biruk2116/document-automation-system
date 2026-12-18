@@ -70,54 +70,48 @@ function isValidVerificationCodeFormat(code) {
  */
 async function buildTamperProofFooterHtml(docId, verifyBaseUrl) {
   const docVerifyUrl = `${verifyBaseUrl}/verify?id=${encodeURIComponent(docId)}`;
-  const qrDocId = await QRCode.toDataURL(docVerifyUrl, { margin: 1, width: 120 });
+  const qrDocId = await QRCode.toDataURL(docVerifyUrl, { margin: 1, width: 160 });
 
   return `
     <div class="tamper-proof-footer" style="
-      display:flex; align-items:flex-start; justify-content:space-between;
-      gap:8px; font-size:9px; color:#555;
-      margin-top:12px; border-top:1px solid #ccc; padding-top:8px;">
-      <!-- LEFT: verify by Doc ID -->
-      <div style="display:flex;align-items:center;gap:6px;flex:1;">
-        <img src="${qrDocId}" alt="Verify by Doc ID QR" style="width:52px;height:52px;flex-shrink:0;" />
-        <div>
-          <div style="font-weight:600;margin-bottom:2px;">Verify Authenticity</div>
-          <div>Scan or visit: <b>${verifyBaseUrl}/verify</b></div>
-          <div>Document ID: <b>${docId}</b></div>
-        </div>
+      display:flex; align-items:center; justify-content:flex-start;
+      gap:6px; font-size:7pt; color:#475569; line-height:1.2;">
+      <!-- BOTTOM-LEFT: compact verify by Doc ID -->
+      <img src="${qrDocId}" alt="Verify by Doc ID QR" style="width:32px;height:32px;flex-shrink:0;display:block;" />
+      <div style="text-align:left;">
+        <div><b>Verify Authenticity</b> · ${verifyBaseUrl}/verify</div>
+        <div>Document ID: <b>${docId}</b></div>
       </div>
     </div>
   `;
 }
 
 /**
- * Secure Document Delivery module: the RIGHT-side QR code embedded in every generated
- * PDF. Encodes ONLY the opaque `verification_id`.
+ * Secure Document Delivery module: the RIGHT-side QR code embedded in draft
+ * PDFs. Encodes ONLY the opaque `verification_id`.
  */
 async function buildDeliveryVerificationQrHtml(verificationId, verifyBaseUrl) {
   const verifyUrl = `${verifyBaseUrl}/verify-qr/${encodeURIComponent(verificationId)}`;
-  const qrScan = await QRCode.toDataURL(verifyUrl, { margin: 1, width: 120 });
+  const qrScan = await QRCode.toDataURL(verifyUrl, { margin: 1, width: 160 });
 
   return `
     <div class="delivery-verification-footer" style="
-      display:flex; align-items:flex-start; justify-content:flex-end;
-      font-size:9px; color:#555; margin-top:4px;">
+      display:flex; align-items:center; justify-content:flex-end;
+      gap:6px; font-size:7pt; color:#475569; line-height:1.2;">
       <!-- RIGHT: scan to get VALID / REVOKED / INVALID instantly -->
-      <div style="display:flex;align-items:center;gap:6px;">
-        <div style="text-align:right;">
-          <div style="font-weight:600;margin-bottom:2px;">Delivery Status</div>
-          <div>Scan to verify: <b>VALID / REVOKED / INVALID</b></div>
-        </div>
-        <img src="${qrScan}" alt="Delivery Status QR" style="width:52px;height:52px;flex-shrink:0;" />
+      <div style="text-align:right;">
+        <div><b>Delivery Status</b></div>
+        <div>Scan: <b>VALID / REVOKED / INVALID</b></div>
       </div>
+      <img src="${qrScan}" alt="Delivery Status QR" style="width:32px;height:32px;flex-shrink:0;display:block;" />
     </div>
   `;
 }
 
 /**
- * Builds the compact final PDF footer containing ONLY:
- *  - Selectable text: "Digitally approved by [Approver Name] | Verification Code: [Code]"
+ * Builds the compact bottom-left corner PDF footer containing:
  *  - Existing DAS QR code encoding the public verification URL with the Verification Code
+ *  - Selectable text: "Verification Code: [Code]"
  */
 async function buildApprovalFooterWithQrHtml({ approverName, verificationCode, verifyBaseUrl, certificateSerial, signedAt }) {
   const esc = (s) =>
@@ -128,26 +122,17 @@ async function buildApprovalFooterWithQrHtml({ approverName, verificationCode, v
       .replace(/"/g, '&quot;');
   const cleanBase = String(verifyBaseUrl || 'http://localhost:5173').replace(/\/+$/, '');
   const verifyUrl = `${cleanBase}/verify/${encodeURIComponent(verificationCode)}`;
-  const qrDataUrl = await QRCode.toDataURL(verifyUrl, { margin: 2, width: 200 });
-  const signedDateText = signedAt ? formatEthiopianDateTime(signedAt) : '';
+  const qrDataUrl = await QRCode.toDataURL(verifyUrl, { margin: 1, width: 200 });
 
   return `
     <div class="tamper-proof-footer" style="
-      display:flex; align-items:center; justify-content:space-between;
-      gap:12px; font-size:10px; color:#1e293b;
-      margin-top:14px; border-top:1px solid #cbd5e1; padding-top:8px;">
-      <div style="flex:1; line-height:1.45; font-family:inherit;">
-        <div style="font-weight:700; color:#15803d; margin-bottom:2px;">
-          Digitally Signed &amp; Approved (RSA-2048 / SHA-256)
-        </div>
-        <div>
-          Digital Signature by <strong>${esc(approverName)}</strong>${signedDateText ? ` on <strong>${esc(signedDateText)}</strong>` : ''}
-        </div>
-        <div style="color:#475569;">
-          Verification Code: <strong>${esc(verificationCode)}</strong>${certificateSerial ? ` | Certificate Serial: <strong>${esc(certificateSerial)}</strong>` : ''}
-        </div>
+      display:flex; align-items:center; justify-content:flex-start;
+      gap:6px; font-size:7pt; color:#475569; line-height:1.25;">
+      <img src="${qrDataUrl}" alt="Verify Document QR" style="width:32px;height:32px;flex-shrink:0;display:block;" />
+      <div style="text-align:left; font-family:inherit;">
+        <div>Verify: <a href="${esc(verifyUrl)}" style="color:#0856C3;text-decoration:none;font-weight:600;">${esc(cleanBase)}/verify</a></div>
+        <div>Verification Code: <strong>${esc(verificationCode)}</strong></div>
       </div>
-      <img src="${qrDataUrl}" alt="Verify Document QR" style="width:52px;height:52px;flex-shrink:0;display:block;" />
     </div>
   `;
 }
