@@ -74,8 +74,6 @@ export default function ReviewDocumentPage() {
   const [sendingOtp, setSendingOtp] = useState(false);
   const [feedback, setFeedback] = useState(null); // { type: 'success' | 'error', message }
   const [outcome, setOutcome] = useState(null); // null | 'approved' | 'rejected' — once set, decision UI is done
-  const [signedViewUrl, setSignedViewUrl] = useState('');
-  const [signedVerificationCode, setSignedVerificationCode] = useState('');
 
   // Who a rejection can be sent to — fetched lazily the moment reject mode opens.
   const [recipients, setRecipients] = useState([]);
@@ -129,16 +127,6 @@ export default function ReviewDocumentPage() {
     try {
       const res = await reviewApproveViaToken(token);
       setFeedback({ type: 'success', message: res.message || 'Document approved successfully.' });
-      if (res?.data?.viewUrl) {
-        const base = import.meta.env?.VITE_API_URL || '/api';
-        const resolved = base === '/api'
-          ? res.data.viewUrl
-          : `${base.replace(/\/api\/?$/, '')}${res.data.viewUrl}`;
-        setSignedViewUrl(resolved);
-      }
-      if (res?.data?.verificationCode) {
-        setSignedVerificationCode(res.data.verificationCode);
-      }
       setOutcome('approved');
     } catch (err) {
       setFeedback({ type: 'error', message: err.message || 'Approval failed.' });
@@ -251,32 +239,6 @@ export default function ReviewDocumentPage() {
                     ? 'An authentic X.509 digital certificate has been embedded and the PDF signed. The generator has been notified.'
                     : 'This link is now spent. You can close this tab.'}
                 </p>
-                {outcome === 'approved' && signedViewUrl && (
-                  <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
-                    {signedVerificationCode && (
-                      <div style={{ fontSize: '0.8rem', color: '#334155' }}>
-                        Verification Code: <strong>{signedVerificationCode}</strong>
-                      </div>
-                    )}
-                    <a
-                      href={signedViewUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn-doc-view"
-                      style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
-                    >
-                      Open document
-                    </a>
-                    <a
-                      href={signedViewUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ fontSize: '0.75rem', color: '#0856C3', wordBreak: 'break-all' }}
-                    >
-                      {signedViewUrl}
-                    </a>
-                  </div>
-                )}
               </div>
             ) : (
               <div className="verify-card" style={{ maxWidth: 600, margin: '16px auto 0' }}>
