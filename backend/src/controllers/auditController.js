@@ -29,8 +29,7 @@ async function getAuditTrail(req, res) {
        LEFT JOIN users u ON u.id = al.user_id
        LEFT JOIN generated_docs gd ON gd.id = al.doc_id
        ${whereClause}
-       ORDER BY al.timestamp DESC
-       LIMIT 500`,
+       ORDER BY al.timestamp DESC, al.id DESC`,
       params
     );
     return res.status(200).json({ success: true, message: 'Audit trail fetched.', data: rows });
@@ -287,22 +286,67 @@ async function searchDocuments(req, res) {
     paramIndex++;
   }
   
-  if (template_name) { 
-    conditions.push(`t.name = $${paramIndex}`); 
-    params.push(template_name); 
+  if (template_name) {
+    // Match exact/whitespace-normalized template name AND all ancestor/descendant versions in its lineage
+    // (e.g. if a template was edited or renamed like "CERTIFICATE  OF PARTICIPATION" -> "Certeficate  Of Participation").
+    const normalizedTarget = String(template_name).trim().replace(/\s+/g, ' ').toLowerCase();
+    let lineageIds = [];
+    try {
+      const [allTpls] = await pool.query('SELECT id, name, parent_template_id FROM templates');
+      const byId = new Map(allTpls.map((r) => [Number(r.id), r]));
+      const childrenMap = new Map();
+      for (const r of allTpls) {
+        if (r.parent_template_id) {
+          const p = Number(r.parent_template_id);
+          if (!childrenMap.has(p)) childrenMap.set(p, []);
+          childrenMap.get(p).push(Number(r.id));
+        }
+      }
+      const seeds = allTpls.filter(
+        (r) => String(r.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === normalizedTarget
+      );
+      const visited = new Set();
+      const queue = seeds.map((s) => Number(s.id));
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        const row = byId.get(cur);
+        if (row?.parent_template_id && !visited.has(Number(row.parent_template_id))) {
+          queue.push(Number(row.parent_template_id));
+        }
+        for (const ch of childrenMap.get(cur) || []) {
+          if (!visited.has(ch)) queue.push(ch);
+        }
+      }
+      lineageIds = Array.from(visited);
+    } catch { /* fallback below */ }
+
+    if (lineageIds.length > 0) {
+      conditions.push(`gd.template_id = ANY($${paramIndex}::int[])`);
+      params.push(lineageIds);
+    } else {
+      conditions.push(`LOWER(REGEXP_REPLACE(TRIM(t.name), '\\s+', ' ', 'g')) = $${paramIndex}`);
+      params.push(normalizedTarget);
+    }
     paramIndex++;
   }
   
   if (date_from) { 
+    const fromDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date_from).trim())
+      ? new Date(`${String(date_from).trim()}T00:00:00.000+03:00`)
+      : date_from;
     conditions.push(`gd.generated_at >= $${paramIndex}`); 
-    params.push(date_from); 
+    params.push(fromDate); 
     paramIndex++;
   }
   
   if (date_to) { 
-    // Include the entire day up to 23:59:59
+    const toDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date_to).trim())
+      ? new Date(`${String(date_to).trim()}T23:59:59.999+03:00`)
+      : `${date_to} 23:59:59.999`;
     conditions.push(`gd.generated_at <= $${paramIndex}`); 
-    params.push(`${date_to} 23:59:59.999`); 
+    params.push(toDate); 
     paramIndex++;
   }
   
@@ -523,67 +567,41 @@ async function getDashboardTrends(req, res) {
  */
 async function getReportFilterOptions(req, res) {
   try {
-    // 1. Templates: ONLY currently existing (non-deleted) templates that appear in current active documents
+    // 1. Templates: ONLY the exact latest non-deleted templates found on the Templates page
     const [templates] = await pool.query(
       `SELECT MIN(t.id) AS id, t.name, MIN(t.category) AS category
        FROM templates t
        WHERE t.deleted_at IS NULL
-         AND EXISTS (
-           SELECT 1 FROM generated_docs gd
-           WHERE gd.template_id = t.id AND gd.deleted_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM templates child
+           WHERE child.parent_template_id = t.id
          )
        GROUP BY t.name
        ORDER BY t.name ASC`
     );
 
-    // 2. Generators: ONLY current active users who generated current non-deleted documents (not all users)
+    // 2. Generators: ALL active registered 'generator' users + 'super_admin' (common across lists)
     const [generators] = await pool.query(
-      `SELECT u.id, u.full_name, u.email
-       FROM users u
-       WHERE u.is_active = 1
-         AND EXISTS (
-           SELECT 1 FROM generated_docs gd
-           WHERE gd.generated_by = u.id AND gd.deleted_at IS NULL
-         )
-       ORDER BY u.full_name ASC`
+      `SELECT id, full_name, email, role
+       FROM users
+       WHERE is_active = 1
+         AND role IN ('generator', 'super_admin')
+       ORDER BY full_name ASC, id ASC`
     );
-    const uniqueGenerators = [];
-    const seenGenNames = new Set();
-    for (const g of generators) {
-      const key = (g.full_name || '').trim().toLowerCase();
-      if (!seenGenNames.has(key)) {
-        seenGenNames.add(key);
-        uniqueGenerators.push(g);
-      }
-    }
 
-    // 3. Approvers: ONLY current active approvers who appear on current non-deleted documents (not all approvers)
+    // 3. Approvers: ALL active registered 'approver' users + 'super_admin' (common across lists)
     const [approvers] = await pool.query(
-      `SELECT u.id, u.full_name, u.email
-       FROM users u
-       WHERE u.is_active = 1
-         AND EXISTS (
-           SELECT 1
-           FROM signature_requests sr
-           JOIN generated_docs gd ON gd.id = sr.doc_id
-           WHERE sr.approver_id = u.id AND gd.deleted_at IS NULL
-         )
-       ORDER BY u.full_name ASC`
+      `SELECT id, full_name, email, role
+       FROM users
+       WHERE is_active = 1
+         AND role IN ('approver', 'super_admin')
+       ORDER BY full_name ASC, id ASC`
     );
-    const uniqueApprovers = [];
-    const seenAppNames = new Set();
-    for (const a of approvers) {
-      const key = (a.full_name || '').trim().toLowerCase();
-      if (!seenAppNames.has(key)) {
-        seenAppNames.add(key);
-        uniqueApprovers.push(a);
-      }
-    }
 
     return res.status(200).json({
       success: true,
       message: 'Filter options fetched.',
-      data: { templates, generators: uniqueGenerators, approvers: uniqueApprovers },
+      data: { templates, generators, approvers },
     });
   } catch (err) {
     console.error('[audit] filter options error:', err);
