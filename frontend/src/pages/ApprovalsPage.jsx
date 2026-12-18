@@ -220,14 +220,6 @@ export default function ApprovalsPage() {
     try {
       const res = await signatureService.approve(activeRequest.id, otpCode.trim());
       showToast(res.message || 'Document approved successfully.', 'success');
-      if (res?.data?.viewUrl) {
-        setLastSignedResult({
-          docId: res.data.docId,
-          docUuid: res.data.docUuid || activeRequest.doc_uuid,
-          verificationCode: res.data.verificationCode,
-          viewUrl: resolveDirectDocUrl(res.data.viewUrl),
-        });
-      }
       closePanel();
       dismissDeepLink();
       loadPending();
@@ -356,52 +348,6 @@ export default function ApprovalsPage() {
 
         {/* Scrollable Document Content Area */}
         <div className="doc-track-content-scroll">
-          {lastSignedResult?.viewUrl && (
-            <div style={{
-              marginBottom: 14,
-              padding: '12px 16px',
-              borderRadius: 8,
-              background: '#F0FDF4',
-              border: '1px solid #BBF7D0',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 12,
-              maxWidth: 696,
-            }}>
-              <div style={{ fontSize: '0.84rem', color: '#166534' }}>
-                <div style={{ fontWeight: 700 }}>
-                  Document Signed &amp; Finalized{lastSignedResult.docUuid ? `: ${lastSignedResult.docUuid}` : ''}
-                </div>
-                <div style={{ fontSize: '0.78rem', marginTop: 2, wordBreak: 'break-all' }}>
-                  {lastSignedResult.verificationCode ? `Verification Code: ${lastSignedResult.verificationCode} · ` : ''}
-                  <a href={lastSignedResult.viewUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#15803D', textDecoration: 'underline' }}>
-                    {lastSignedResult.viewUrl}
-                  </a>
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <a
-                  href={lastSignedResult.viewUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn-doc-view"
-                  style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
-                >
-                  Open document
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setLastSignedResult(null)}
-                  className="doc-track-link-btn"
-                  style={{ fontSize: '0.78rem' }}
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
           {deepLinkReq && (
             <div style={{
               marginBottom: 14,
