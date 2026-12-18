@@ -2090,7 +2090,7 @@ async function assignGenerator(req, res) {
 
     const [genRows] = await pool.query(
       `SELECT id, full_name, email, role FROM users 
-       WHERE id = ? AND is_active = 1 AND role IN ('generator', 'system_admin', 'super_admin')`,
+       WHERE id = ? AND is_active = 1 AND role = 'generator'`,
       [generator_id]
     );
 
@@ -2499,7 +2499,7 @@ async function listGenerators(req, res) {
     const [rows] = await pool.query(
       `SELECT id, full_name, email, role 
        FROM users 
-       WHERE role IN ('generator', 'system_admin', 'super_admin') AND is_active = 1
+       WHERE role = 'generator' AND is_active = 1
        ORDER BY full_name ASC`
     );
     return res.status(200).json({ success: true, data: rows });
