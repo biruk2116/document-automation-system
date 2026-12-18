@@ -206,6 +206,17 @@
   width: 100%; border-collapse: collapse; background: var(--bg-surface);
   font-size: 0.85rem; min-width: 720px;
 }
+.ar-table-audit {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 840px;
+}
+.ar-table-audit thead th,
+.ar-table-audit tbody td {
+  width: 16.6667%;
+  padding: 13px 18px;
+  overflow-wrap: anywhere;
+}
 .ar-table thead th {
   text-align: left; background: var(--bg-subtle); color: var(--text-muted);
   font-weight: 600; font-size: 0.72rem; text-transform: uppercase;
